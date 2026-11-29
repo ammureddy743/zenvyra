@@ -28,9 +28,11 @@ export function Footer() {
           {/* Brand Column */}
           <div className="lg:col-span-5 space-y-4">
             <Link href="/" className="inline-flex items-center gap-2.5">
-              <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-violet-600 via-fuchsia-500 to-cyan-500 text-white shadow-sm">
-                <Sparkles className="h-4 w-4" />
-              </div>
+              <img
+                src="/assets/zenvyra-icon.png"
+                alt="Zenvyra icon"
+                className="h-9 w-9 rounded-xl shadow-sm object-cover"
+              />
               <span className="text-xl font-bold tracking-tight bg-gradient-to-r from-violet-600 via-fuchsia-500 to-cyan-500 bg-clip-text text-transparent">
                 Zenvyra
               </span>

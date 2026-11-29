@@ -106,9 +106,11 @@ export function Navbar() {
         <div className="mx-auto flex h-[90px] max-w-7xl items-center justify-between px-4 sm:px-6 lg:px-8">
           {/* Brand */}
           <Link href="/" className="flex items-center gap-2.5 group shrink-0">
-            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-violet-600 via-fuchsia-500 to-cyan-500 text-white shadow-sm">
-              <Sparkles className="h-4 w-4" />
-            </div>
+            <img
+              src="/assets/zenvyra-icon.png"
+              alt="Zenvyra icon"
+              className="h-8 w-8 rounded-lg shadow-sm object-cover"
+            />
             <span className="text-lg font-bold tracking-tight bg-gradient-to-r from-violet-600 via-fuchsia-500 to-cyan-500 bg-clip-text text-transparent">
               Zenvyra
             </span>
@@ -187,16 +189,6 @@ export function Navbar() {
               className="text-sm font-medium text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100 transition-colors"
             >
               FAQ
-            </Link>
-            <Link
-              href="/admin"
-              className={`text-sm font-medium transition-colors ${
-                pathname === "/admin"
-                  ? "text-violet-600 dark:text-violet-400"
-                  : "text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100"
-              }`}
-            >
-              Admin
             </Link>
           </nav>
 

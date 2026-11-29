@@ -5,11 +5,17 @@ import {
   Activity,
   AlertTriangle,
   BarChart3,
+  KeyRound,
+  Lock,
+  LogOut,
   RefreshCw,
   Shield,
+  UserCheck,
   Users,
 } from "lucide-react";
 import { useAuth } from "./AuthContext";
+
+const ADMIN_SESSION_KEY = "zenvyra-admin-key";
 
 const API_BASE =
   process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "") || "http://localhost:8000";
@@ -28,6 +34,14 @@ interface RecentError {
   created_at: string;
 }
 
+interface LoginEvent {
+  email: string;
+  event_type: string;
+  status: string;
+  message: string;
+  created_at: string;
+}
+
 interface AdminMetricsResponse {
   source: string;
   total_users: number | null;
@@ -35,24 +49,39 @@ interface AdminMetricsResponse {
   total_errors: number;
   tools: ToolMetric[];
   recent_errors: RecentError[];
+  recent_logins?: LoginEvent[];
 }
 
 export function AdminDashboard() {
   const { user } = useAuth();
+  const [adminKey, setAdminKey] = useState<string>("");
+  const [keyInput, setKeyInput] = useState<string>("");
+  const [authorized, setAuthorized] = useState<boolean>(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [verifying, setVerifying] = useState<boolean>(false);
   const [metrics, setMetrics] = useState<AdminMetricsResponse | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const loadMetrics = useCallback(async () => {
+  const loadMetrics = useCallback(async (activeKey: string) => {
     setLoading(true);
     setError(null);
     try {
       const res = await fetch(`${API_BASE}/api/v1/admin/metrics`, {
         cache: "no-store",
+        headers: {
+          ...(activeKey ? { "X-Admin-Key": activeKey } : {}),
+          ...(user?.email ? { "X-Admin-Email": user.email } : {}),
+        },
       });
+      if (res.status === 403) {
+        setAuthorized(false);
+        return;
+      }
       if (!res.ok) throw new Error(`Backend returned ${res.status}`);
       const data = (await res.json()) as AdminMetricsResponse;
       setMetrics(data);
+      setAuthorized(true);
     } catch (err) {
       setError(
         err instanceof Error ? err.message : "Could not load admin metrics."
@@ -60,16 +89,100 @@ export function AdminDashboard() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [user?.email]);
 
   useEffect(() => {
-    loadMetrics();
-  }, [loadMetrics]);
+    const saved = sessionStorage.getItem(ADMIN_SESSION_KEY) || "";
+    if (saved) {
+      setAdminKey(saved);
+      void loadMetrics(saved);
+    } else if (user?.email) {
+      void loadMetrics("");
+    }
+  }, [loadMetrics, user?.email]);
+
+  const handleDeveloperUnlock = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setVerifying(true);
+    setAuthError(null);
+    try {
+      const res = await fetch(`${API_BASE}/api/v1/admin/verify`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          admin_key: keyInput.trim(),
+          admin_email: user?.email || "",
+        }),
+      });
+      if (!res.ok) {
+        setAuthError("Invalid developer key. This page is restricted to admins/developers only.");
+        return;
+      }
+      const clean = keyInput.trim();
+      sessionStorage.setItem(ADMIN_SESSION_KEY, clean);
+      setAdminKey(clean);
+      setAuthorized(true);
+      await loadMetrics(clean);
+    } catch {
+      setAuthError("Unable to verify developer key with backend.");
+    } finally {
+      setVerifying(false);
+    }
+  };
 
   const maxRuns = Math.max(
     1,
     ...(metrics?.tools.map((t) => t.total_runs) ?? [1])
   );
+
+  if (!authorized) {
+    return (
+      <div className="mx-auto max-w-md px-4 py-16">
+        <div className="rounded-3xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-7 sm:p-8 shadow-xl space-y-5">
+          <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-rose-500/10 text-rose-600 dark:text-rose-400">
+            <Lock className="h-7 w-7" />
+          </div>
+          <div className="text-center space-y-1.5">
+            <h1 className="text-xl font-bold tracking-tight">Developer &amp; Admin Only</h1>
+            <p className="text-xs text-zinc-600 dark:text-zinc-400">
+              Regular user accounts cannot view this page. Enter the developer access key to unlock platform metrics and login logs.
+            </p>
+          </div>
+
+          {authError && (
+            <div className="rounded-xl border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/30 p-3 text-xs text-rose-700 dark:text-rose-200">
+              {authError}
+            </div>
+          )}
+
+          <form onSubmit={handleDeveloperUnlock} className="space-y-3">
+            <div>
+              <label className="block text-xs font-medium mb-1">Developer Access Key</label>
+              <div className="relative">
+                <KeyRound className="h-4 w-4 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="password"
+                  required
+                  value={keyInput}
+                  onChange={(e) => setKeyInput(e.target.value)}
+                  placeholder="Enter developer key"
+                  className="w-full rounded-xl border border-zinc-200 dark:border-zinc-800 bg-transparent pl-9 pr-3 py-2.5 text-sm outline-none focus:border-violet-500"
+                />
+              </div>
+            </div>
+            <button
+              type="submit"
+              disabled={verifying}
+              className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 px-5 py-2.5 text-sm font-semibold text-white shadow-sm hover:opacity-95 disabled:opacity-50"
+            >
+              <Shield className="h-4 w-4" />
+              {verifying ? "Verifying..." : "Unlock Admin Dashboard"}
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="mx-auto max-w-7xl px-4 py-8 sm:px-6 lg:px-8 space-y-6">
@@ -88,15 +201,29 @@ export function AdminDashboard() {
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={loadMetrics}
-          disabled={loading}
-          className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200 dark:border-zinc-800 px-3.5 py-2 text-xs font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-900 disabled:opacity-50"
-        >
-          <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-          Refresh
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => loadMetrics(adminKey)}
+            disabled={loading}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200 dark:border-zinc-800 px-3.5 py-2 text-xs font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-900 disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+            Refresh
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              sessionStorage.removeItem(ADMIN_SESSION_KEY);
+              setAdminKey("");
+              setAuthorized(false);
+            }}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200 dark:border-zinc-800 px-3 py-2 text-xs font-semibold text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30"
+          >
+            <LogOut className="h-3.5 w-3.5" />
+            Lock
+          </button>
+        </div>
       </div>
 
       {error && (
@@ -122,9 +249,9 @@ export function AdminDashboard() {
               : "—"}
           </div>
           <p className="mt-1 text-[11px] text-zinc-500">
-            {metrics?.total_users === null
-              ? "Set SUPABASE_URL & SUPABASE_SERVICE_ROLE_KEY on backend for user count"
-              : "Synced from Supabase profiles"}
+            {metrics?.source.includes("supabase")
+              ? "Synced from Supabase profiles"
+              : "Unique registered emails"}
           </p>
         </div>
 
@@ -206,6 +333,59 @@ export function AdminDashboard() {
             </tbody>
           </table>
         </div>
+      </div>
+
+      {/* User Logins & One-Time Gmail Activity */}
+      <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-6">
+        <div className="flex items-center justify-between gap-2 mb-3">
+          <div className="flex items-center gap-2">
+            <UserCheck className="h-4 w-4 text-violet-500" />
+            <h2 className="text-base font-semibold">User Logins &amp; Gmail Activity</h2>
+          </div>
+          <span className="text-[11px] text-zinc-500">One-time Gmail enforcement active</span>
+        </div>
+
+        {!metrics?.recent_logins?.length ? (
+          <p className="text-xs text-zinc-500">No login or signup events recorded yet.</p>
+        ) : (
+          <div className="space-y-2">
+            {metrics.recent_logins.map((ev, i) => {
+              const isIssue = ev.status === "blocked" || ev.status === "error";
+              return (
+                <div
+                  key={`${ev.email}-${i}`}
+                  className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-xs ${
+                    isIssue
+                      ? "border-amber-200 dark:border-amber-900/60 bg-amber-50/50 dark:bg-amber-950/20"
+                      : "border-zinc-200 dark:border-zinc-800 bg-zinc-50/60 dark:bg-zinc-950/40"
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-semibold">{ev.email}</span>
+                    <span className="rounded-full bg-zinc-200/80 dark:bg-zinc-800 px-2 py-0.5 text-[10px] uppercase font-medium">
+                      {ev.event_type}
+                    </span>
+                    <span
+                      className={`rounded-full px-2 py-0.5 text-[10px] uppercase font-semibold ${
+                        ev.status === "allowed"
+                          ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+                          : "bg-rose-500/15 text-rose-600 dark:text-rose-400"
+                      }`}
+                    >
+                      {ev.status}
+                    </span>
+                    {ev.message && (
+                      <span className="text-zinc-600 dark:text-zinc-400">{ev.message}</span>
+                    )}
+                  </div>
+                  <span className="font-mono text-[11px] text-zinc-500">
+                    {new Date(ev.created_at).toLocaleString()}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {/* Recent Errors */}

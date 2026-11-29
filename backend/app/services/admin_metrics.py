@@ -1,7 +1,9 @@
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import json
 import logging
+from pathlib import Path
 
 from app.config import get_settings
 
@@ -31,9 +33,112 @@ class MetricsStore:
         default_factory=lambda: defaultdict(ToolRuntimeStats)
     )
     recent_errors: list[dict[str, str]] = field(default_factory=list)
+    used_emails: set[str] = field(default_factory=set)
+    login_events: list[dict[str, str]] = field(default_factory=list)
 
 
 _RUNTIME_METRICS = MetricsStore()
+
+
+def _metrics_file() -> Path:
+    return get_settings().temp_dir / "admin_metrics.json"
+
+
+def _save_metrics() -> None:
+    try:
+        path = _metrics_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "tools": {
+                k: {
+                    "total_runs": v.total_runs,
+                    "successful_runs": v.successful_runs,
+                    "error_count": v.error_count,
+                    "total_ms": v.total_ms,
+                }
+                for k, v in _RUNTIME_METRICS.tools.items()
+            },
+            "recent_errors": _RUNTIME_METRICS.recent_errors,
+            "used_emails": sorted(_RUNTIME_METRICS.used_emails),
+            "login_events": _RUNTIME_METRICS.login_events,
+        }
+        path.write_text(json.dumps(payload), encoding="utf-8")
+    except Exception as exc:
+        logger.warning("Failed to persist admin metrics: %s", exc)
+
+
+def _load_metrics() -> None:
+    try:
+        path = _metrics_file()
+        if not path.exists():
+            return
+        data = json.loads(path.read_text(encoding="utf-8"))
+        for tid, raw in (data.get("tools") or {}).items():
+            _RUNTIME_METRICS.tools[tid] = ToolRuntimeStats(
+                total_runs=int(raw.get("total_runs", 0)),
+                successful_runs=int(raw.get("successful_runs", 0)),
+                error_count=int(raw.get("error_count", 0)),
+                total_ms=int(raw.get("total_ms", 0)),
+            )
+        _RUNTIME_METRICS.recent_errors = list(data.get("recent_errors") or [])[:20]
+        _RUNTIME_METRICS.used_emails = set(data.get("used_emails") or [])
+        _RUNTIME_METRICS.login_events = list(data.get("login_events") or [])[:50]
+    except Exception as exc:
+        logger.warning("Failed to load persisted admin metrics: %s", exc)
+
+
+_load_metrics()
+
+
+def record_login_event(
+    email: str,
+    event_type: str = "login",
+    status: str = "allowed",
+    message: str = "",
+) -> None:
+    clean = email.strip().lower()
+    if not clean:
+        return
+    if status == "allowed":
+        _RUNTIME_METRICS.used_emails.add(clean)
+    _RUNTIME_METRICS.login_events.insert(
+        0,
+        {
+            "email": clean,
+            "event_type": event_type,
+            "status": status,
+            "message": message[:240],
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        },
+    )
+    if len(_RUNTIME_METRICS.login_events) > 50:
+        _RUNTIME_METRICS.login_events.pop()
+    _save_metrics()
+
+
+def check_and_claim_email(email: str) -> dict:
+    clean = email.strip().lower()
+    if not clean or "@" not in clean:
+        return {"allowed": False, "detail": "Please enter a valid email address."}
+    if clean in _RUNTIME_METRICS.used_emails:
+        record_login_event(
+            clean,
+            event_type="signup",
+            status="blocked",
+            message="Duplicate Gmail blocked (one-time use only).",
+        )
+        return {
+            "allowed": False,
+            "detail": "This Gmail has already been used. Each Gmail can only be used one time.",
+        }
+    _RUNTIME_METRICS.used_emails.add(clean)
+    record_login_event(
+        clean,
+        event_type="signup",
+        status="allowed",
+        message="Registered with one-time Gmail check.",
+    )
+    return {"allowed": True, "detail": "OK"}
 
 
 def record_tool_run(tool_id: str, processing_ms: int) -> None:
@@ -41,6 +146,7 @@ def record_tool_run(tool_id: str, processing_ms: int) -> None:
     stats.total_runs += 1
     stats.successful_runs += 1
     stats.total_ms += max(0, processing_ms)
+    _save_metrics()
 
 
 def record_tool_error(tool_id: str, error_message: str) -> None:
@@ -57,6 +163,7 @@ def record_tool_error(tool_id: str, error_message: str) -> None:
     )
     if len(_RUNTIME_METRICS.recent_errors) > 20:
         _RUNTIME_METRICS.recent_errors.pop()
+    _save_metrics()
 
 
 def get_admin_metrics() -> dict:
@@ -123,9 +230,10 @@ def get_admin_metrics() -> dict:
 
     return {
         "source": source,
-        "total_users": total_users,
+        "total_users": total_users if total_users is not None else len(_RUNTIME_METRICS.used_emails),
         "total_runs": total_runs,
         "total_errors": total_errors,
         "tools": list(tool_rows.values()),
         "recent_errors": recent_errors,
+        "recent_logins": list(_RUNTIME_METRICS.login_events),
     }

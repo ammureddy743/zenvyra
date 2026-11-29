@@ -13,6 +13,8 @@ class Settings(BaseSettings):
     default_bg_model: str = "birefnet-general"
     supabase_url: str = ""
     supabase_service_role_key: str = ""
+    admin_access_key: str = "zenvyra-dev-2026"
+    admin_emails: str = ""
 
     model_config = SettingsConfigDict(
         env_file=".env",

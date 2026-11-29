@@ -1,7 +1,12 @@
-from fastapi import APIRouter
+from fastapi import APIRouter, Body, Header, HTTPException
 
 from app.config import get_settings
-from app.services.admin_metrics import get_admin_metrics
+from app.services.admin_metrics import (
+    check_and_claim_email,
+    get_admin_metrics,
+    record_login_event,
+)
+from app.services.auth_store import authenticate_user, register_user
 from app.services.bg_remover import SUPPORTED_MODELS
 
 router = APIRouter(tags=["Health & Discovery"])
@@ -47,6 +52,77 @@ async def list_tools():
     }
 
 
+def _is_authorized_admin(admin_key: str | None, admin_email: str | None) -> bool:
+    if admin_key and admin_key == settings.admin_access_key:
+        return True
+    allowed = {
+        e.strip().lower() for e in settings.admin_emails.split(",") if e.strip()
+    }
+    if admin_email and admin_email.strip().lower() in allowed:
+        return True
+    return False
+
+
+@router.post(f"{settings.api_v1_prefix}/admin/verify")
+async def verify_admin_access(
+    admin_key: str = Body("", embed=True),
+    admin_email: str = Body("", embed=True),
+):
+    if not _is_authorized_admin(admin_key, admin_email):
+        raise HTTPException(
+            status_code=403,
+            detail="Developer / Admin access only.",
+        )
+    return {"authorized": True}
+
+
 @router.get(f"{settings.api_v1_prefix}/admin/metrics")
-async def admin_metrics():
+async def admin_metrics(
+    x_admin_key: str | None = Header(default=None),
+    x_admin_email: str | None = Header(default=None),
+):
+    if not _is_authorized_admin(x_admin_key, x_admin_email):
+        raise HTTPException(
+            status_code=403,
+            detail="Developer / Admin access only.",
+        )
     return get_admin_metrics()
+
+
+@router.post(f"{settings.api_v1_prefix}/admin/login-event")
+async def log_login_event(
+    email: str = Body(..., embed=True),
+    event_type: str = Body("login", embed=True),
+    status: str = Body("allowed", embed=True),
+    message: str = Body("", embed=True),
+):
+    record_login_event(email=email, event_type=event_type, status=status, message=message)
+    return {"ok": True}
+
+
+@router.post(f"{settings.api_v1_prefix}/auth/check-one-time-email")
+async def verify_one_time_email(email: str = Body(..., embed=True)):
+    return check_and_claim_email(email)
+
+
+@router.post(f"{settings.api_v1_prefix}/auth/register")
+async def auth_register(
+    email: str = Body(..., embed=True),
+    password: str = Body(..., embed=True),
+    full_name: str = Body("", embed=True),
+):
+    ok, detail, user = register_user(email=email, password=password, full_name=full_name)
+    if not ok:
+        raise HTTPException(status_code=400, detail=detail)
+    return {"user": user, "message": detail}
+
+
+@router.post(f"{settings.api_v1_prefix}/auth/login")
+async def auth_login(
+    email: str = Body(..., embed=True),
+    password: str = Body(..., embed=True),
+):
+    ok, detail, user = authenticate_user(email=email, password=password)
+    if not ok:
+        raise HTTPException(status_code=401, detail=detail)
+    return {"user": user, "message": detail}
