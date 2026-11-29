@@ -4,9 +4,9 @@ import time
 from typing import Literal
 
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import Image, ImageFilter, ImageOps
 
-from app.services.bg_remover import get_rembg_session
+from app.services.bg_remover import _decontaminate_edges, get_rembg_session
 
 PassportPreset = Literal["us-2x2", "eu-35x45", "uk-35x45", "india-35x45"]
 ExportFormat = Literal["png", "jpeg"]
@@ -59,13 +59,25 @@ def process_passport_photo(
     if max(original.width, original.height) > 1280:
         original.thumbnail((1280, 1280), Image.Resampling.LANCZOS)
     session = get_rembg_session("u2netp")
-    cutout = remove(original, session=session)
+    try:
+        cutout = remove(
+            original,
+            session=session,
+            post_process_mask=False,
+            alpha_matting=True,
+            alpha_matting_foreground_threshold=240,
+            alpha_matting_background_threshold=15,
+            alpha_matting_erode_size=5,
+        )
+    except Exception:
+        cutout = remove(original, session=session, post_process_mask=False)
     if isinstance(cutout, Image.Image):
         cutout = cutout.convert("RGBA")
     elif isinstance(cutout, np.ndarray):
         cutout = Image.fromarray(cutout).convert("RGBA")
     else:
         cutout = Image.open(BytesIO(cutout)).convert("RGBA")
+    cutout = _decontaminate_edges(cutout)
 
     # Find foreground bounding box so subject is centered with proper headroom
     alpha = np.array(cutout)[:, :, 3]
@@ -101,6 +113,7 @@ def process_passport_photo(
     bg_rgb = _parse_hex_color(bg_color)
     single_photo = Image.new("RGB", (target_w, target_h), bg_rgb)
     single_photo.paste(fitted, mask=fitted.split()[3])
+    single_photo = single_photo.filter(ImageFilter.UnsharpMask(radius=1.1, percent=110, threshold=2))
 
     if printable_sheet:
         # 4x6 inch printable sheet @ 300 DPI (1800 x 1200 px)
