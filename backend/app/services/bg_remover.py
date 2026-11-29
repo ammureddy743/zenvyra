@@ -62,6 +62,32 @@ def _assess_input_quality(width: int, height: int, file_bytes: int) -> str | Non
     return None
 
 
+def _decontaminate_edges(rgba_image: Image.Image) -> Image.Image:
+    """Remove white/background color halo from semi-transparent edge pixels."""
+    from scipy.ndimage import distance_transform_edt  # pyrefly: ignore[untyped-import]
+
+    arr = np.array(rgba_image, dtype=np.uint8)
+    alpha = arr[:, :, 3]
+
+    # Drop faint background haze (<12) to eliminate outer white fringe
+    alpha = np.where(alpha < 12, 0, alpha).astype(np.uint8)
+    arr[:, :, 3] = alpha
+
+    pure_fg = alpha >= 242
+    edge_mask = (alpha > 0) & (~pure_fg)
+
+    if np.any(pure_fg) and np.any(edge_mask):
+        # Replace contaminated edge RGB with nearest pure foreground pixel RGB
+        _, indices = distance_transform_edt(~pure_fg, return_indices=True)
+        nearest_y = indices[0][edge_mask]
+        nearest_x = indices[1][edge_mask]
+        arr[edge_mask, 0] = arr[nearest_y, nearest_x, 0]
+        arr[edge_mask, 1] = arr[nearest_y, nearest_x, 1]
+        arr[edge_mask, 2] = arr[nearest_y, nearest_x, 2]
+
+    return Image.fromarray(arr, mode="RGBA")
+
+
 def _refine_alpha_channel(
     rgba_image: Image.Image,
     feather: float = 0.0,
@@ -149,7 +175,18 @@ def process_background_removal(
     from rembg import remove
 
     session = get_rembg_session(model_name)
-    cutout = remove(working_img, session=session, post_process_mask=True)
+    try:
+        cutout = remove(
+            working_img,
+            session=session,
+            post_process_mask=False,
+            alpha_matting=True,
+            alpha_matting_foreground_threshold=240,
+            alpha_matting_background_threshold=15,
+            alpha_matting_erode_size=5,
+        )
+    except Exception:
+        cutout = remove(working_img, session=session, post_process_mask=False)
     if isinstance(cutout, Image.Image):
         cutout = cutout.convert("RGBA")
     elif isinstance(cutout, np.ndarray):
@@ -157,6 +194,7 @@ def process_background_removal(
     else:
         cutout = Image.open(BytesIO(cutout)).convert("RGBA")
 
+    cutout = _decontaminate_edges(cutout)
     cutout = _refine_alpha_channel(
         cutout,
         feather=feather,
@@ -171,7 +209,7 @@ def process_background_removal(
         rgb_bg.save(out_buffer, format="JPEG", quality=96, subsampling=0, optimize=True)
         content_type = "image/jpeg"
     else:
-        cutout.save(out_buffer, format="PNG", compress_level=3)
+        cutout.save(out_buffer, format="PNG", compress_level=1)
         content_type = "image/png"
 
     elapsed_ms = int((time.perf_counter() - started) * 1000)
