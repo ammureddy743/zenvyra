@@ -11,7 +11,7 @@ class Settings(BaseSettings):
         "http://localhost:3001,http://127.0.0.1:3001,"
         "https://zenvyra-sage.vercel.app"
     )
-    max_upload_mb: int = 20
+    max_upload_mb: int = 50
     temp_dir: Path = Path("./tmp_uploads")
     file_retention_hours: int = 24
     default_bg_model: str = "birefnet-general"

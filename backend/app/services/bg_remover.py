@@ -202,6 +202,10 @@ def process_background_removal(
     else:
         working_img = original.copy()
 
+    # Bound working resolution to 1600px max side so large 12MP-48MP uploads stay within 512MB RAM
+    if max(working_img.width, working_img.height) > 1600:
+        working_img.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
+
     from rembg import remove
 
     session = get_rembg_session(model_name)

@@ -25,10 +25,52 @@ import { useToolHandoff } from "./ToolHandoffContext";
 import { SendToToolBar } from "./SendToToolBar";
 import { createZip } from "@/lib/zip";
 
-const MAX_BYTES = 20 * 1024 * 1024;
-const ACCEPTED_TYPES = new Set(["image/jpeg", "image/jpg", "image/png", "image/webp"]);
+const MAX_BYTES = 100 * 1024 * 1024;
+const IMAGE_EXT_RE = /\.(jpe?g|png|webp|gif|bmp|avif|tiff?|heic|heif)$/i;
+const isImageFile = (file: File) =>
+  file.type.toLowerCase().startsWith("image/") || (!file.type && IMAGE_EXT_RE.test(file.name));
 const API_BASE =
   process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "") || "http://localhost:8000";
+
+async function prepareUploadImage(file: File, maxSide = 2048): Promise<File> {
+  if (typeof window === "undefined") return file;
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error("Could not decode image."));
+      el.src = objectUrl;
+    });
+    const w = img.naturalWidth;
+    const h = img.naturalHeight;
+    const largest = Math.max(w, h);
+    if (largest <= maxSide && file.size <= 4 * 1024 * 1024) {
+      return file;
+    }
+    const scale = largest > maxSide ? maxSide / largest : 1;
+    const targetW = Math.max(1, Math.round(w * scale));
+    const targetH = Math.max(1, Math.round(h * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = targetW;
+    canvas.height = targetH;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return file;
+    ctx.drawImage(img, 0, 0, targetW, targetH);
+    const outType = file.type === "image/png" ? "image/png" : "image/jpeg";
+    const blob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob(resolve, outType, outType === "image/jpeg" ? 0.92 : undefined)
+    );
+    if (!blob) return file;
+    const ext = outType === "image/png" ? "png" : "jpg";
+    const baseName = file.name.replace(/\.[^/.]+$/, "") || "image";
+    return new File([blob], `${baseName}.${ext}`, { type: outType });
+  } catch {
+    return file;
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
 
 type BgModel = "u2netp" | "isnet-general-use" | "birefnet-general";
 type ExportFormat = "png" | "jpeg";
@@ -237,8 +279,9 @@ export function BackgroundRemoverStudio() {
       setErrorMsg(null);
 
       try {
+        const uploadFile = await prepareUploadImage(targetFile);
         const formData = new FormData();
-        formData.append("file", targetFile);
+        formData.append("file", uploadFile);
         formData.append("model", model);
         formData.append("export_format", "png");
         formData.append("bg_color", bgColor);
@@ -306,13 +349,13 @@ export function BackgroundRemoverStudio() {
       setProcessingMs(null);
       setStudioView("compare");
 
-      if (!ACCEPTED_TYPES.has(selected.type.toLowerCase())) {
-        setErrorMsg("Unsupported format. Please upload a JPG, PNG, or WebP image.");
+      if (!isImageFile(selected)) {
+        setErrorMsg("Unsupported format. Please upload a valid image file.");
         return;
       }
 
       if (selected.size > MAX_BYTES) {
-        setErrorMsg("File is larger than 20 MB. Please choose a smaller image.");
+        setErrorMsg("File is larger than 100 MB. Please choose a smaller image.");
         return;
       }
 
@@ -369,10 +412,10 @@ export function BackgroundRemoverStudio() {
     const valid: BatchItem[] = [];
     const rejected: string[] = [];
     selected.forEach((selectedFile, index) => {
-      if (!ACCEPTED_TYPES.has(selectedFile.type.toLowerCase())) {
+      if (!isImageFile(selectedFile)) {
         rejected.push(`${selectedFile.name}: unsupported file type`);
       } else if (selectedFile.size > MAX_BYTES) {
-        rejected.push(`${selectedFile.name}: larger than 20 MB`);
+        rejected.push(`${selectedFile.name}: larger than 100 MB`);
       } else {
         valid.push({
           id: `${selectedFile.name}-${selectedFile.lastModified}-${index}`,
@@ -395,8 +438,9 @@ export function BackgroundRemoverStudio() {
       current.id === item.id ? { ...current, status: "processing", error: undefined } : current
     ));
     try {
+      const uploadFile = await prepareUploadImage(item.file);
       const formData = new FormData();
-      formData.append("file", item.file);
+      formData.append("file", uploadFile);
       formData.append("model", model);
       formData.append("export_format", "png");
       formData.append("bg_color", bgColor);

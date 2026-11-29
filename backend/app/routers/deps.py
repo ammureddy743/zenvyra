@@ -8,10 +8,10 @@ ALLOWED_MIME_TYPES = {"image/jpeg", "image/jpg", "image/png", "image/webp"}
 async def read_and_validate_image(file: UploadFile) -> bytes:
     """Read and validate uploaded image bytes against MIME type and size limits."""
     settings = get_settings()
-    if file.content_type and file.content_type.lower() not in ALLOWED_MIME_TYPES:
+    if file.content_type and not file.content_type.lower().startswith("image/"):
         raise HTTPException(
             status_code=415,
-            detail="Unsupported file format. Please upload a JPG, PNG, or WebP image.",
+            detail="Unsupported file format. Please upload a valid image file.",
         )
 
     raw_bytes = await file.read()
