@@ -130,7 +130,14 @@ export function PassportMakerStudio() {
       setResultUrl(URL.createObjectURL(blob));
       consumeCredit();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Passport photo failed.");
+      const msg = err instanceof Error ? err.message : "Passport photo failed.";
+      if (msg.toLowerCase().includes("failed to fetch")) {
+        setErrorMsg(
+          `Cannot connect to the AI backend at ${API_BASE}. Make sure the FastAPI server is running.`
+        );
+      } else {
+        setErrorMsg(msg);
+      }
     } finally {
       setIsProcessing(false);
     }

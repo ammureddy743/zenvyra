@@ -175,18 +175,7 @@ def process_background_removal(
     from rembg import remove
 
     session = get_rembg_session(model_name)
-    try:
-        cutout = remove(
-            working_img,
-            session=session,
-            post_process_mask=False,
-            alpha_matting=True,
-            alpha_matting_foreground_threshold=240,
-            alpha_matting_background_threshold=15,
-            alpha_matting_erode_size=5,
-        )
-    except Exception:
-        cutout = remove(working_img, session=session, post_process_mask=False)
+    cutout = remove(working_img, session=session, post_process_mask=False)
     if isinstance(cutout, Image.Image):
         cutout = cutout.convert("RGBA")
     elif isinstance(cutout, np.ndarray):

@@ -59,18 +59,7 @@ def process_passport_photo(
     if max(original.width, original.height) > 1280:
         original.thumbnail((1280, 1280), Image.Resampling.LANCZOS)
     session = get_rembg_session("u2netp")
-    try:
-        cutout = remove(
-            original,
-            session=session,
-            post_process_mask=False,
-            alpha_matting=True,
-            alpha_matting_foreground_threshold=240,
-            alpha_matting_background_threshold=15,
-            alpha_matting_erode_size=5,
-        )
-    except Exception:
-        cutout = remove(original, session=session, post_process_mask=False)
+    cutout = remove(original, session=session, post_process_mask=False)
     if isinstance(cutout, Image.Image):
         cutout = cutout.convert("RGBA")
     elif isinstance(cutout, np.ndarray):
