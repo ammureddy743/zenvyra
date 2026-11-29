@@ -52,15 +52,14 @@ def process_photo_restoration(
     started = time.perf_counter()
 
     original = ImageOps.exif_transpose(Image.open(BytesIO(raw_bytes))).convert("RGB")
-    arr = np.array(original, dtype=np.float32)
-
-    # 1. Remove dust/speckle noise
+    # 1. Fast native Pillow dust/speckle denoise
     if denoise_strength > 0:
         size = 3 if denoise_strength <= 1.5 else 5
-        for c in range(3):
-            denoised_c = median_filter(arr[:, :, c], size=size)
-            alpha = min(float(denoise_strength), 2.0) * 0.35
-            arr[:, :, c] = arr[:, :, c] * (1.0 - alpha) + denoised_c * alpha
+        denoised_img = original.filter(ImageFilter.MedianFilter(size=size))
+        alpha = min(float(denoise_strength), 2.0) * 0.35
+        arr = np.array(original, dtype=np.float32) * (1.0 - alpha) + np.array(denoised_img, dtype=np.float32) * alpha
+    else:
+        arr = np.array(original, dtype=np.float32)
 
     # 2. Local adaptive contrast restoration (recovers faded highlights/shadows)
     norm = np.clip(arr / 255.0, 0.0, 1.0)
@@ -85,7 +84,7 @@ def process_photo_restoration(
         restored.save(out_buffer, format="JPEG", quality=96, subsampling=0, optimize=True)
         content_type = "image/jpeg"
     else:
-        restored.save(out_buffer, format="PNG", compress_level=3)
+        restored.save(out_buffer, format="PNG", compress_level=1)
         content_type = "image/png"
 
     elapsed_ms = int((time.perf_counter() - started) * 1000)

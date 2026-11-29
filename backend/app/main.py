@@ -9,6 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.config import get_settings
 from app.routers import health_router, image_tools_router, media_gen_router
 from app.services.admin_metrics import record_tool_error, record_tool_run
+from app.services.bg_remover import get_rembg_session
 from app.services.cleanup import periodic_cleanup_loop, purge_expired_files
 
 logging.basicConfig(level=logging.INFO)
@@ -19,6 +20,7 @@ logger = logging.getLogger("zenvyra.api")
 async def lifespan(app: FastAPI):
     settings = get_settings()
     purge_expired_files(settings.temp_dir, settings.file_retention_hours)
+    asyncio.create_task(asyncio.to_thread(get_rembg_session, "u2netp"))
     cleanup_task = asyncio.create_task(
         periodic_cleanup_loop(settings.temp_dir, settings.file_retention_hours)
     )

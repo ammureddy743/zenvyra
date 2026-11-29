@@ -33,11 +33,17 @@ class BgRemovalResult:
 
 
 def get_rembg_session(model_name: AllowedModel) -> "BaseSession":
-    """Lazily initialize and cache the ONNX session per model."""
+    """Lazily initialize and cache a low-memory ONNX session per model."""
     if model_name not in _SESSION_CACHE:
+        import onnxruntime as ort  # pyrefly: ignore[untyped-import]
         from rembg import new_session
 
-        _SESSION_CACHE[model_name] = new_session(model_name)
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = 1
+        opts.inter_op_num_threads = 1
+        opts.enable_cpu_mem_arena = False
+        opts.enable_mem_pattern = False
+        _SESSION_CACHE[model_name] = new_session(model_name, sess_options=opts)
     return _SESSION_CACHE[model_name]
 
 

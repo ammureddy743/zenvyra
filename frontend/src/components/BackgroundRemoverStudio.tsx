@@ -246,10 +246,19 @@ export function BackgroundRemoverStudio() {
         formData.append("smooth", String(smooth));
         formData.append("shift_edge", String(shiftEdge));
 
-        const response = await fetch(`${API_BASE}/api/v1/remove-background`, {
+        let response = await fetch(`${API_BASE}/api/v1/remove-background`, {
           method: "POST",
           body: formData,
-        });
+        }).catch(() => null);
+
+        // Retry once if cloud backend was waking up from cold start (502/503/network)
+        if (!response || response.status === 502 || response.status === 503) {
+          await new Promise((r) => setTimeout(r, 2500));
+          response = await fetch(`${API_BASE}/api/v1/remove-background`, {
+            method: "POST",
+            body: formData,
+          });
+        }
 
         if (!response.ok) {
           let detail = "Failed to process image.";

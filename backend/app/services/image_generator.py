@@ -60,10 +60,18 @@ def _is_censored_placeholder(image_bytes: bytes) -> bool:
         return False
 
 
-def _fit_to_target(image_bytes: bytes, target_w: int, target_h: int) -> bytes:
+def _fit_to_target(
+    image_bytes: bytes,
+    target_w: int,
+    target_h: int,
+    trim_bottom_pct: float = 0.0,
+) -> bytes:
     """Center-crop and resize generated image to exact requested dimensions."""
     with Image.open(BytesIO(image_bytes)) as img:
         rgb = img.convert("RGB")
+        if trim_bottom_pct > 0:
+            w, h = rgb.size
+            rgb = rgb.crop((0, 0, w, max(1, int(h * (1.0 - trim_bottom_pct)))))
         if rgb.size == (target_w, target_h):
             return image_bytes
         fitted = ImageOps.fit(rgb, (target_w, target_h), method=Image.Resampling.LANCZOS)
@@ -80,34 +88,22 @@ async def _try_pollinations(
     safe_w: int,
     safe_h: int,
 ) -> tuple[bytes, str] | None:
-    """Try Pollinations image generation across safe fallback resolutions."""
-    candidates: list[tuple[int, int]] = [(safe_w, safe_h)]
-    for fallback in [(1024, 1024), (512, 512)]:
-        if fallback not in candidates:
-            candidates.append(fallback)
-
-    for req_w, req_h in candidates:
-        url = (
-            f"https://image.pollinations.ai/prompt/{quote(full_prompt)}"
-            f"?width={req_w}&height={req_h}"
+    """Fast single-shot Pollinations attempt; immediately yields to AI Horde on 402/5xx."""
+    req_w, req_h = (512, 512) if (safe_w != safe_h) else (min(safe_w, 768), min(safe_h, 768))
+    url = (
+        f"https://image.pollinations.ai/prompt/{quote(full_prompt)}"
+        f"?width={req_w}&height={req_h}"
+    )
+    try:
+        resp = await client.get(url, timeout=10.0)
+        if resp.status_code != 200:
+            return None
+        img_bytes = _fit_to_target(
+            resp.content, safe_w, safe_h, trim_bottom_pct=0.07
         )
-        if (req_w, req_h) == (safe_w, safe_h):
-            url += f"&seed={seed}"
-        try:
-            resp = await client.get(url)
-            if resp.status_code in (402, 429, 500, 502, 503, 504):
-                await asyncio.sleep(0.4)
-                continue
-            resp.raise_for_status()
-            img_bytes = resp.content
-            ct = resp.headers.get("content-type", "image/jpeg").split(";")[0]
-            if (req_w, req_h) != (safe_w, safe_h):
-                img_bytes = _fit_to_target(img_bytes, safe_w, safe_h)
-                ct = "image/jpeg"
-            return img_bytes, ct
-        except Exception:
-            await asyncio.sleep(0.3)
-    return None
+        return img_bytes, "image/jpeg"
+    except Exception:
+        return None
 
 
 async def _try_aihorde(
@@ -118,8 +114,8 @@ async def _try_aihorde(
     safe_h: int,
 ) -> tuple[bytes, str]:
     """Fallback to AI Horde anonymous text-to-image queue."""
-    # AI Horde anonymous tier allows up to 576x576 with 20 steps & k_dpmpp_2m without kudos upfront
-    horde_w, horde_h = 576, 576
+    # Fast 512x512 with 15 steps & k_dpmpp_2m for quicker queue turnaround
+    horde_w, horde_h = 512, 512
     horde_prompt = (
         f"{full_prompt} ### {negative_prompt}" if negative_prompt else full_prompt
     )
@@ -135,9 +131,8 @@ async def _try_aihorde(
             "params": {
                 "width": horde_w,
                 "height": horde_h,
-                "steps": 20,
-                "sampler_name": "k_dpmpp_2m",
-                "karras": True,
+                "steps": 12,
+                "sampler_name": "k_euler_a",
                 "n": 1,
             },
             "nsfw": False,
@@ -147,8 +142,8 @@ async def _try_aihorde(
     submit.raise_for_status()
     job_id = submit.json()["id"]
 
-    for _ in range(10):
-        await asyncio.sleep(4.0)
+    for idx in range(20):
+        await asyncio.sleep(1.5 if idx == 0 else 2.2)
         check_resp = await client.get(
             f"https://aihorde.net/api/v2/generate/check/{job_id}",
             headers=headers,

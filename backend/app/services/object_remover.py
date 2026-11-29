@@ -40,10 +40,10 @@ def process_object_removal(
     if not np.any(mask_arr):
         result_img = original
     else:
-        # For large images, compute biharmonic inpainting on a bounded proxy and blend back
+        # Bound biharmonic proxy to 512px max side for fast (<1.5s) inpainting
         max_side = max(original.width, original.height)
-        if max_side > 1024:
-            scale = 1024 / max_side
+        if max_side > 512:
+            scale = 512 / max_side
             small_size = (
                 max(1, int(original.width * scale)),
                 max(1, int(original.height * scale)),
@@ -75,7 +75,7 @@ def process_object_removal(
         result_img.save(out_buffer, format="JPEG", quality=96, subsampling=0, optimize=True)
         content_type = "image/jpeg"
     else:
-        result_img.save(out_buffer, format="PNG", compress_level=3)
+        result_img.save(out_buffer, format="PNG", compress_level=1)
         content_type = "image/png"
 
     elapsed_ms = int((time.perf_counter() - started) * 1000)

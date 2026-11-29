@@ -77,7 +77,7 @@ def process_upscale(
         rgb_out.save(out_buffer, format="JPEG", quality=96, subsampling=0, optimize=True)
         content_type = "image/jpeg"
     else:
-        upscaled.save(out_buffer, format="PNG", compress_level=3)
+        upscaled.save(out_buffer, format="PNG", compress_level=1)
         content_type = "image/png"
 
     elapsed_ms = int((time.perf_counter() - started) * 1000)
