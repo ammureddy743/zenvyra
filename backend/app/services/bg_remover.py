@@ -63,28 +63,58 @@ def _assess_input_quality(width: int, height: int, file_bytes: int) -> str | Non
 
 
 def _decontaminate_edges(rgba_image: Image.Image) -> Image.Image:
-    """Remove white/background color halo from semi-transparent edge pixels."""
-    from scipy.ndimage import distance_transform_edt  # pyrefly: ignore[untyped-import]
+    """Remove white/background color halo and trapped hair-edge background bleed."""
+    from scipy.ndimage import (  # pyrefly: ignore[untyped-import]
+        binary_dilation,
+        binary_erosion,
+        distance_transform_edt,
+    )
 
     arr = np.array(rgba_image, dtype=np.uint8)
-    alpha = arr[:, :, 3]
+    alpha = arr[:, :, 3].copy()
 
-    # Drop faint background haze (<12) to eliminate outer white fringe
-    alpha = np.where(alpha < 12, 0, alpha).astype(np.uint8)
-    arr[:, :, 3] = alpha
+    # Estimate original background color from confident background pixels
+    bg_pixels = arr[alpha < 15, :3]
+    bg_est = np.median(bg_pixels, axis=0) if len(bg_pixels) > 100 else None
 
-    pure_fg = alpha >= 242
-    edge_mask = (alpha > 0) & (~pure_fg)
+    # Drop faint background haze (<20) to eliminate outer white fringe
+    alpha = np.where(alpha < 20, 0, alpha).astype(np.uint8)
 
-    if np.any(pure_fg) and np.any(edge_mask):
-        # Replace contaminated edge RGB with nearest pure foreground pixel RGB
+    pure_fg_raw = alpha >= 245
+    eroded_fg = binary_erosion(pure_fg_raw, iterations=2)
+    pure_fg = eroded_fg if np.any(eroded_fg) else pure_fg_raw
+
+    if np.any(pure_fg):
         _, indices = distance_transform_edt(~pure_fg, return_indices=True)
-        nearest_y = indices[0][edge_mask]
-        nearest_x = indices[1][edge_mask]
-        arr[edge_mask, 0] = arr[nearest_y, nearest_x, 0]
-        arr[edge_mask, 1] = arr[nearest_y, nearest_x, 1]
-        arr[edge_mask, 2] = arr[nearest_y, nearest_x, 2]
+        nearest_y = indices[0]
+        nearest_x = indices[1]
 
+        # Attenuate trapped background pixels in boundary band (e.g. white gaps in dark hair)
+        if bg_est is not None:
+            near_edge = binary_dilation(alpha < 235, iterations=5) & (alpha > 0)
+            if np.any(near_edge):
+                edge_rgb = arr[near_edge, :3].astype(np.float32)
+                fg_rgb = arr[nearest_y[near_edge], nearest_x[near_edge], :3].astype(np.float32)
+                bg_f = bg_est.astype(np.float32)
+                color_dist = np.linalg.norm(edge_rgb - bg_f, axis=1)
+                fg_bg_dist = np.linalg.norm(fg_rgb - bg_f, axis=1)
+                trapped = (fg_bg_dist > 55.0) & (color_dist < 42.0)
+                if np.any(trapped):
+                    scale = np.ones(len(color_dist), dtype=np.float32)
+                    scale[trapped] = np.clip((color_dist[trapped] - 16.0) / 26.0, 0.0, 1.0)
+                    ey, ex = np.where(near_edge)
+                    alpha[ey, ex] = np.clip(alpha[ey, ex].astype(np.float32) * scale, 0, 255).astype(np.uint8)
+
+        # Replace contaminated edge RGB with nearest eroded pure foreground pixel RGB
+        edge_mask = (alpha > 0) & (~pure_fg)
+        if np.any(edge_mask):
+            ny = nearest_y[edge_mask]
+            nx = nearest_x[edge_mask]
+            arr[edge_mask, 0] = arr[ny, nx, 0]
+            arr[edge_mask, 1] = arr[ny, nx, 1]
+            arr[edge_mask, 2] = arr[ny, nx, 2]
+
+    arr[:, :, 3] = alpha
     return Image.fromarray(arr, mode="RGBA")
 
 
