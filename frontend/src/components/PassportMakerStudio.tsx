@@ -54,6 +54,10 @@ export function PassportMakerStudio() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   useEffect(() => {
+    fetch(`${API_BASE}/health`).catch(() => {});
+  }, []);
+
+  useEffect(() => {
     const p = searchParams.get("preset") as Preset | null;
     if (p && PRESETS.some((item) => item.id === p)) setPreset(p);
     const bg = searchParams.get("bg");
@@ -100,10 +104,19 @@ export function PassportMakerStudio() {
       formData.append("printable_sheet", String(printableSheet));
       formData.append("export_format", exportFormat);
 
-      const res = await fetch(`${API_BASE}/api/v1/passport-photo`, {
+      let res = await fetch(`${API_BASE}/api/v1/passport-photo`, {
         method: "POST",
         body: formData,
-      });
+      }).catch(() => null);
+
+      // Retry once if cloud backend is waking up from cold start
+      if (!res || res.status === 502 || res.status === 503) {
+        await new Promise((r) => setTimeout(r, 2500));
+        res = await fetch(`${API_BASE}/api/v1/passport-photo`, {
+          method: "POST",
+          body: formData,
+        });
+      }
 
       if (!res.ok) {
         const err = await res.json().catch(() => null);

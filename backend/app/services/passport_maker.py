@@ -55,6 +55,9 @@ def process_passport_photo(
     started = time.perf_counter()
 
     original = ImageOps.exif_transpose(Image.open(BytesIO(raw_bytes))).convert("RGBA")
+    # Bound input to 1280px max side before segmentation (passport output is <= 600px, saves RAM & time)
+    if max(original.width, original.height) > 1280:
+        original.thumbnail((1280, 1280), Image.Resampling.LANCZOS)
     session = get_rembg_session("u2netp")
     cutout = remove(original, session=session)
     if isinstance(cutout, Image.Image):
