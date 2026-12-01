@@ -85,34 +85,36 @@ def _decontaminate_edges(rgba_image: Image.Image) -> Image.Image:
     pure_fg = eroded_fg if np.any(eroded_fg) else pure_fg_raw
 
     if np.any(pure_fg):
-        _, indices = distance_transform_edt(~pure_fg, return_indices=True)
-        nearest_y = indices[0]
-        nearest_x = indices[1]
+        edt_res = distance_transform_edt(~pure_fg, return_indices=True)
+        if isinstance(edt_res, tuple) and len(edt_res) == 2:
+            indices = edt_res[1]
+            nearest_y = indices[0]
+            nearest_x = indices[1]
 
-        # Attenuate trapped background pixels in boundary band (e.g. white gaps in dark hair)
-        if bg_est is not None:
-            near_edge = binary_dilation(alpha < 235, iterations=5) & (alpha > 0)
-            if np.any(near_edge):
-                edge_rgb = arr[near_edge, :3].astype(np.float32)
-                fg_rgb = arr[nearest_y[near_edge], nearest_x[near_edge], :3].astype(np.float32)
-                bg_f = bg_est.astype(np.float32)
-                color_dist = np.linalg.norm(edge_rgb - bg_f, axis=1)
-                fg_bg_dist = np.linalg.norm(fg_rgb - bg_f, axis=1)
-                trapped = (fg_bg_dist > 55.0) & (color_dist < 42.0)
-                if np.any(trapped):
-                    scale = np.ones(len(color_dist), dtype=np.float32)
-                    scale[trapped] = np.clip((color_dist[trapped] - 16.0) / 26.0, 0.0, 1.0)
-                    ey, ex = np.where(near_edge)
-                    alpha[ey, ex] = np.clip(alpha[ey, ex].astype(np.float32) * scale, 0, 255).astype(np.uint8)
+            # Attenuate trapped background pixels in boundary band (e.g. white gaps in dark hair)
+            if bg_est is not None:
+                near_edge = binary_dilation(alpha < 235, iterations=5) & (alpha > 0)
+                if np.any(near_edge):
+                    edge_rgb = arr[near_edge, :3].astype(np.float32)
+                    fg_rgb = arr[nearest_y[near_edge], nearest_x[near_edge], :3].astype(np.float32)
+                    bg_f = bg_est.astype(np.float32)
+                    color_dist = np.linalg.norm(edge_rgb - bg_f, axis=1)
+                    fg_bg_dist = np.linalg.norm(fg_rgb - bg_f, axis=1)
+                    trapped = (fg_bg_dist > 55.0) & (color_dist < 42.0)
+                    if np.any(trapped):
+                        scale = np.ones(len(color_dist), dtype=np.float32)
+                        scale[trapped] = np.clip((color_dist[trapped] - 16.0) / 26.0, 0.0, 1.0)
+                        ey, ex = np.where(near_edge)
+                        alpha[ey, ex] = np.clip(alpha[ey, ex].astype(np.float32) * scale, 0, 255).astype(np.uint8)
 
-        # Replace contaminated edge RGB with nearest eroded pure foreground pixel RGB
-        edge_mask = (alpha > 0) & (~pure_fg)
-        if np.any(edge_mask):
-            ny = nearest_y[edge_mask]
-            nx = nearest_x[edge_mask]
-            arr[edge_mask, 0] = arr[ny, nx, 0]
-            arr[edge_mask, 1] = arr[ny, nx, 1]
-            arr[edge_mask, 2] = arr[ny, nx, 2]
+            # Replace contaminated edge RGB with nearest eroded pure foreground pixel RGB
+            edge_mask = (alpha > 0) & (~pure_fg)
+            if np.any(edge_mask):
+                ny = nearest_y[edge_mask]
+                nx = nearest_x[edge_mask]
+                arr[edge_mask, 0] = arr[ny, nx, 0]
+                arr[edge_mask, 1] = arr[ny, nx, 1]
+                arr[edge_mask, 2] = arr[ny, nx, 2]
 
     arr[:, :, 3] = alpha
     return Image.fromarray(arr, mode="RGBA")

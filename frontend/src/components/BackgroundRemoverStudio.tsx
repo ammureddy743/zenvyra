@@ -375,10 +375,8 @@ export function BackgroundRemoverStudio() {
 
       setFile(selected);
       setOriginalUrl(objectUrl);
-      // Picsart-style instant auto-cutout on upload
-      void executeRemoval(selected);
     },
-    [executeRemoval]
+    []
   );
 
   const handleSampleClick = async (sample: (typeof SAMPLES)[number]) => {
