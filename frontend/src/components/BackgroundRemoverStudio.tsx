@@ -32,8 +32,12 @@ const isImageFile = (file: File) =>
 const API_BASE =
   process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "") || "http://localhost:8000";
 
-async function prepareUploadImage(file: File, maxSide = 2048): Promise<File> {
+async function prepareUploadImage(file: File, maxSide = 6000): Promise<File> {
   if (typeof window === "undefined") return file;
+  // Send original file untouched unless it exceeds backend upload limits (45 MB)
+  if (file.size <= 45 * 1024 * 1024) {
+    return file;
+  }
   const objectUrl = URL.createObjectURL(file);
   try {
     const img = await new Promise<HTMLImageElement>((resolve, reject) => {
@@ -45,9 +49,6 @@ async function prepareUploadImage(file: File, maxSide = 2048): Promise<File> {
     const w = img.naturalWidth;
     const h = img.naturalHeight;
     const largest = Math.max(w, h);
-    if (largest <= maxSide && file.size <= 4 * 1024 * 1024) {
-      return file;
-    }
     const scale = largest > maxSide ? maxSide / largest : 1;
     const targetW = Math.max(1, Math.round(w * scale));
     const targetH = Math.max(1, Math.round(h * scale));
@@ -59,7 +60,7 @@ async function prepareUploadImage(file: File, maxSide = 2048): Promise<File> {
     ctx.drawImage(img, 0, 0, targetW, targetH);
     const outType = file.type === "image/png" ? "image/png" : "image/jpeg";
     const blob = await new Promise<Blob | null>((resolve) =>
-      canvas.toBlob(resolve, outType, outType === "image/jpeg" ? 0.92 : undefined)
+      canvas.toBlob(resolve, outType, outType === "image/jpeg" ? 0.96 : undefined)
     );
     if (!blob) return file;
     const ext = outType === "image/png" ? "png" : "jpg";
@@ -72,7 +73,44 @@ async function prepareUploadImage(file: File, maxSide = 2048): Promise<File> {
   }
 }
 
-type BgModel = "u2netp" | "isnet-general-use" | "birefnet-general";
+type BgModel =
+  | "isnet-general-use"
+  | "u2net_human_seg"
+  | "u2net"
+  | "u2netp"
+  | "birefnet-general";
+
+const MODEL_OPTIONS: ReadonlyArray<{
+  id: BgModel;
+  title: string;
+  desc: string;
+}> = [
+  {
+    id: "u2netp",
+    title: "Quick Draft (Fastest)",
+    desc: "Instant (~1s) for simple objects or plain backgrounds",
+  },
+  {
+    id: "u2net",
+    title: "Balanced Studio",
+    desc: "Clean cutouts for photos, pets & objects (~2–4s)",
+  },
+  {
+    id: "u2net_human_seg",
+    title: "Portrait & People",
+    desc: "Best for faces, people & studio portraits (~2–4s)",
+  },
+  {
+    id: "isnet-general-use",
+    title: "Pro Quality (Recommended)",
+    desc: "Best all-around: sharp hair, jewelry & product edges (~3–5s)",
+  },
+  {
+    id: "birefnet-general",
+    title: "Ultra HD (8 GB+ RAM)",
+    desc: "Max hair detail on 8 GB+ PCs (auto-switches to Pro if low RAM)",
+  },
+];
 type ExportFormat = "png" | "jpeg";
 type StudioView = "compare" | "brush";
 type BackdropMode = "transparent" | "color" | "gradient" | "image";
@@ -200,7 +238,7 @@ async function svgToPngFile(svg: string, filename: string): Promise<File> {
 }
 
 export function BackgroundRemoverStudio() {
-  const { credits, consumeCredit } = useCredits();
+  const { credits, isUnlimited, consumeCredit } = useCredits();
   const { consumePendingFile } = useToolHandoff();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const batchFileInputRef = useRef<HTMLInputElement>(null);
@@ -212,7 +250,7 @@ export function BackgroundRemoverStudio() {
   const [resultUrl, setResultUrl] = useState<string | null>(null);
   const [dimensions, setDimensions] = useState<{ w: number; h: number } | null>(null);
 
-  const [model, setModel] = useState<BgModel>("u2netp");
+  const [model, setModel] = useState<BgModel>("isnet-general-use");
   const [exportFormat, setExportFormat] = useState<ExportFormat>("png");
 
   const [backdropMode, setBackdropMode] = useState<BackdropMode>("transparent");
@@ -678,7 +716,14 @@ export function BackgroundRemoverStudio() {
         <div className="space-y-5 rounded-2xl border border-zinc-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-900 sm:p-6">
           <input ref={batchFileInputRef} type="file" multiple accept="image/jpeg,image/png,image/webp" className="hidden" aria-label="Choose images for batch background removal" onChange={(event) => { selectBatchFiles(event.target.files); event.target.value = ""; }} />
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="text-sm"><span className="font-semibold">Available credits: {credits}</span><span className="ml-2 text-zinc-500 dark:text-zinc-400">{batchItems.length}/20 images selected</span></div>
+            <div className="text-sm">
+              <span className="font-semibold">
+                Available credits: {isUnlimited ? "Unlimited (Dev)" : credits}
+              </span>
+              <span className="ml-2 text-zinc-500 dark:text-zinc-400">
+                {batchItems.length}/20 images selected
+              </span>
+            </div>
             <button type="button" disabled={isBatchProcessing} onClick={() => batchFileInputRef.current?.click()} className="inline-flex min-h-10 items-center gap-2 rounded-xl bg-violet-600 px-4 text-sm font-semibold text-white transition hover:bg-violet-500 disabled:opacity-50"><ImagePlus className="h-4 w-4" />{batchItems.length ? "Choose images" : "Choose up to 20 images"}</button>
           </div>
 
@@ -902,7 +947,9 @@ export function BackgroundRemoverStudio() {
                     <p className="text-sm font-semibold">
                       Removing background at full resolution... ({elapsedSec}s)
                     </p>
-                    <p className="text-xs text-zinc-300 mt-1">Model: {model}</p>
+                    <p className="text-xs text-zinc-300 mt-1">
+                      Mode: {MODEL_OPTIONS.find((m) => m.id === model)?.title ?? model}
+                    </p>
                   </div>
                 )}
               </div>
@@ -1044,28 +1091,10 @@ export function BackgroundRemoverStudio() {
               {/* Model Selection */}
               <div>
                 <label className="block text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400 mb-2">
-                  AI Segmentation Model
+                  Cutout Quality Mode
                 </label>
                 <div className="grid grid-cols-1 gap-2">
-                  {(
-                    [
-                      {
-                        id: "u2netp",
-                        title: "U2-Net Fast (Recommended)",
-                        desc: "Fastest (~1–3s) & works on free cloud tier",
-                      },
-                      {
-                        id: "isnet-general-use",
-                        title: "IS-Net General Use",
-                        desc: "Sharper product & portrait edges (~179 MB)",
-                      },
-                      {
-                        id: "birefnet-general",
-                        title: "BiRefNet General",
-                        desc: "Best hair detail (needs 2 GB+ RAM)",
-                      },
-                    ] as const
-                  ).map((m) => (
+                  {MODEL_OPTIONS.map((m) => (
                     <button
                       key={m.id}
                       type="button"
@@ -1189,10 +1218,7 @@ export function BackgroundRemoverStudio() {
                     </button>
                     <button
                       type="button"
-                      onClick={() => {
-                        setExportFormat("jpeg");
-                        if (backdropMode === "transparent") setBackdropMode("color");
-                      }}
+                      onClick={() => setExportFormat("jpeg")}
                       className={`rounded-lg border py-2 font-medium ${
                         exportFormat === "jpeg"
                           ? "border-violet-500 bg-violet-50 dark:bg-violet-950/30 text-violet-700 dark:text-violet-300"
@@ -1203,13 +1229,22 @@ export function BackgroundRemoverStudio() {
                     </button>
                   </div>
 
+                  {exportFormat === "jpeg" && backdropMode === "transparent" && (
+                    <p className="text-[11px] text-amber-600 dark:text-amber-400">
+                      JPEG does not support transparency and will fill the background with{" "}
+                      <span className="font-mono">{bgColor}</span>. Use PNG for a transparent cutout.
+                    </p>
+                  )}
+
                   <button
                     type="button"
                     onClick={handleDownload}
                     className="w-full flex items-center justify-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition-colors"
                   >
                     <Download className="h-4 w-4" />
-                    Download {exportFormat.toUpperCase()}
+                    {exportFormat === "png" && backdropMode === "transparent"
+                      ? "Download Transparent PNG"
+                      : `Download ${exportFormat.toUpperCase()}`}
                   </button>
 
                   <SendToToolBar

@@ -3,25 +3,32 @@
 import React, { createContext, useContext, useEffect, useRef, useState } from "react";
 
 const DAILY_LIMIT = 10;
+const DEV_CREDITS = 9999;
+const IS_DEV = process.env.NODE_ENV !== "production";
 const STORAGE_KEY = "zenvyra-daily-credits";
 
 interface CreditsContextValue {
   credits: number;
   dailyLimit: number;
+  isUnlimited: boolean;
   consumeCredit: () => boolean;
 }
 
 const CreditsContext = createContext<CreditsContextValue>({
-  credits: DAILY_LIMIT,
+  credits: IS_DEV ? DEV_CREDITS : DAILY_LIMIT,
   dailyLimit: DAILY_LIMIT,
+  isUnlimited: IS_DEV,
   consumeCredit: () => true,
 });
 
 export function CreditsProvider({ children }: { children: React.ReactNode }) {
-  const [credits, setCredits] = useState<number>(DAILY_LIMIT);
-  const creditsRef = useRef(DAILY_LIMIT);
+  const initialCredits = IS_DEV ? DEV_CREDITS : DAILY_LIMIT;
+  const [credits, setCredits] = useState<number>(initialCredits);
+  const creditsRef = useRef(initialCredits);
 
   useEffect(() => {
+    if (IS_DEV) return;
+
     const today = new Date().toISOString().slice(0, 10);
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
@@ -44,6 +51,7 @@ export function CreditsProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const consumeCredit = (): boolean => {
+    if (IS_DEV) return true;
     if (creditsRef.current <= 0) return false;
     const next = creditsRef.current - 1;
     creditsRef.current = next;
@@ -62,7 +70,12 @@ export function CreditsProvider({ children }: { children: React.ReactNode }) {
 
   return (
     <CreditsContext.Provider
-      value={{ credits, dailyLimit: DAILY_LIMIT, consumeCredit }}
+      value={{
+        credits,
+        dailyLimit: DAILY_LIMIT,
+        isUnlimited: IS_DEV,
+        consumeCredit,
+      }}
     >
       {children}
     </CreditsContext.Provider>

@@ -81,7 +81,7 @@ const TOOL_MENU = [
 export function Navbar() {
   const pathname = usePathname();
   const { theme, toggleTheme } = useTheme();
-  const { credits, dailyLimit } = useCredits();
+  const { credits, dailyLimit, isUnlimited } = useCredits();
   const { user, signOut } = useAuth();
   const [mobileOpen, setMobileOpen] = useState(false);
   const [toolsOpen, setToolsOpen] = useState(false);
@@ -195,14 +195,24 @@ export function Navbar() {
           {/* Right Actions */}
           <div className="flex items-center gap-1.5 sm:gap-2.5">
             <div
-              title="Daily free AI credits"
+              title={
+                isUnlimited
+                  ? "Unlimited credits in development mode"
+                  : "Daily free AI credits"
+              }
               className="flex items-center gap-1 rounded-full border border-violet-200 dark:border-violet-900/60 bg-violet-50/80 dark:bg-violet-950/40 px-2.5 sm:px-3 py-1 text-xs font-medium text-violet-700 dark:text-violet-300 whitespace-nowrap"
             >
               <Zap className="h-3.5 w-3.5 shrink-0 text-violet-500" />
-              <span>
-                {credits}/{dailyLimit}
-                <span className="hidden sm:inline"> credits</span>
-              </span>
+              {isUnlimited ? (
+                <span>
+                  Dev <span className="hidden sm:inline">• Unlimited</span>
+                </span>
+              ) : (
+                <span>
+                  {credits}/{dailyLimit}
+                  <span className="hidden sm:inline"> credits</span>
+                </span>
+              )}
             </div>
 
             <button

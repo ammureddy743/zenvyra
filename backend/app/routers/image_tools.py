@@ -21,7 +21,14 @@ router = APIRouter(prefix=settings.api_v1_prefix, tags=["Image Editing Tools"])
 @router.post("/remove-background")
 async def remove_background(
     file: UploadFile = File(...),
-    model: Literal["u2netp", "isnet-general-use", "birefnet-general"] = Form("u2netp"),
+    model: Literal[
+        "isnet-general-use",
+        "u2net",
+        "u2net_human_seg",
+        "u2netp",
+        "birefnet-general",
+        "birefnet-portrait",
+    ] = Form("isnet-general-use"),
     export_format: Literal["png", "jpeg"] = Form("png"),
     bg_color: str = Form("#ffffff"),
     feather: float = Form(0.0),
