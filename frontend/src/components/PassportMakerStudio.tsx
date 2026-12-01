@@ -16,11 +16,10 @@ import { BeforeAfterSlider } from "./BeforeAfterSlider";
 import { useCredits } from "./CreditsContext";
 import { useToolHandoff } from "./ToolHandoffContext";
 import { SendToToolBar } from "./SendToToolBar";
+import { API_BASE, fetchWithBackendWakeup } from "@/lib/api";
 
 const MAX_BYTES = 20 * 1024 * 1024;
 const ACCEPTED_TYPES = new Set(["image/jpeg", "image/jpg", "image/png", "image/webp"]);
-const API_BASE =
-  process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "") || "http://localhost:8000";
 
 type Preset = "us-2x2" | "eu-35x45" | "uk-35x45" | "india-35x45";
 
@@ -104,19 +103,10 @@ export function PassportMakerStudio() {
       formData.append("printable_sheet", String(printableSheet));
       formData.append("export_format", exportFormat);
 
-      let res = await fetch(`${API_BASE}/api/v1/passport-photo`, {
+      const res = await fetchWithBackendWakeup("/api/v1/passport-photo", {
         method: "POST",
         body: formData,
-      }).catch(() => null);
-
-      // Retry once if cloud backend is waking up from cold start
-      if (!res || res.status === 502 || res.status === 503) {
-        await new Promise((r) => setTimeout(r, 2500));
-        res = await fetch(`${API_BASE}/api/v1/passport-photo`, {
-          method: "POST",
-          body: formData,
-        });
-      }
+      });
 
       if (!res.ok) {
         const err = await res.json().catch(() => null);

@@ -23,14 +23,13 @@ import { BrushTouchupCanvas } from "./BrushTouchupCanvas";
 import { useCredits } from "./CreditsContext";
 import { useToolHandoff } from "./ToolHandoffContext";
 import { SendToToolBar } from "./SendToToolBar";
+import { API_BASE, fetchWithBackendWakeup } from "@/lib/api";
 import { createZip } from "@/lib/zip";
 
 const MAX_BYTES = 100 * 1024 * 1024;
 const IMAGE_EXT_RE = /\.(jpe?g|png|webp|gif|bmp|avif|tiff?|heic|heif)$/i;
 const isImageFile = (file: File) =>
   file.type.toLowerCase().startsWith("image/") || (!file.type && IMAGE_EXT_RE.test(file.name));
-const API_BASE =
-  process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "") || "http://localhost:8000";
 
 async function prepareUploadImage(file: File, maxSide = 6000): Promise<File> {
   if (typeof window === "undefined") return file;
@@ -327,19 +326,10 @@ export function BackgroundRemoverStudio() {
         formData.append("smooth", String(smooth));
         formData.append("shift_edge", String(shiftEdge));
 
-        let response = await fetch(`${API_BASE}/api/v1/remove-background`, {
+        const response = await fetchWithBackendWakeup("/api/v1/remove-background", {
           method: "POST",
           body: formData,
-        }).catch(() => null);
-
-        // Retry once if cloud backend was waking up from cold start (502/503/network)
-        if (!response || response.status === 502 || response.status === 503) {
-          await new Promise((r) => setTimeout(r, 2500));
-          response = await fetch(`${API_BASE}/api/v1/remove-background`, {
-            method: "POST",
-            body: formData,
-          });
-        }
+        });
 
         if (!response.ok) {
           let detail = "Failed to process image.";
@@ -484,7 +474,7 @@ export function BackgroundRemoverStudio() {
       formData.append("smooth", String(smooth));
       formData.append("shift_edge", String(shiftEdge));
 
-      const response = await fetch(`${API_BASE}/api/v1/remove-background`, {
+      const response = await fetchWithBackendWakeup("/api/v1/remove-background", {
         method: "POST",
         body: formData,
       });

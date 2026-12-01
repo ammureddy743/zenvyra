@@ -6,7 +6,7 @@ from typing import Literal
 import numpy as np
 from PIL import Image, ImageFilter, ImageOps
 
-from app.services.bg_remover import _decontaminate_edges, get_rembg_session
+from app.services.bg_remover import _fallback_edge_cleanup, get_rembg_session
 
 PassportPreset = Literal["us-2x2", "eu-35x45", "uk-35x45", "india-35x45"]
 ExportFormat = Literal["png", "jpeg"]
@@ -66,7 +66,14 @@ def process_passport_photo(
         cutout = Image.fromarray(cutout).convert("RGBA")
     else:
         cutout = Image.open(BytesIO(cutout)).convert("RGBA")
-    cutout = _decontaminate_edges(cutout)
+    raw_rgb_f32 = np.array(original.convert("RGB"), dtype=np.float32) / 255.0
+    raw_alpha_f32 = np.array(cutout.split()[3], dtype=np.float32) / 255.0
+    fg_f32, alpha_f32 = _fallback_edge_cleanup(raw_rgb_f32, raw_alpha_f32)
+    rgba_u8 = np.dstack([
+        np.clip(np.rint(fg_f32 * 255.0), 0, 255).astype(np.uint8),
+        np.clip(np.rint(alpha_f32 * 255.0), 0, 255).astype(np.uint8),
+    ])
+    cutout = Image.fromarray(rgba_u8, mode="RGBA")
 
     # Find foreground bounding box so subject is centered with proper headroom
     alpha = np.array(cutout)[:, :, 3]
