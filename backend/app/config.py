@@ -12,6 +12,7 @@ class Settings(BaseSettings):
         "https://zenvyra-sage.vercel.app"
     )
     max_upload_mb: int = 50
+    bg_max_upload_mb: int = 40
     temp_dir: Path = Path("./tmp_uploads")
     file_retention_hours: int = 24
     default_bg_model: str = "pro"
@@ -33,6 +34,10 @@ class Settings(BaseSettings):
     @property
     def max_upload_bytes(self) -> int:
         return self.max_upload_mb * 1024 * 1024
+
+    @property
+    def bg_max_upload_bytes(self) -> int:
+        return self.bg_max_upload_mb * 1024 * 1024
 
 
 @lru_cache

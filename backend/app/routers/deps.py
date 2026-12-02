@@ -26,6 +26,38 @@ async def read_and_validate_image(file: UploadFile) -> bytes:
     return raw_bytes
 
 
+async def read_and_validate_bg_image(file: UploadFile) -> bytes:
+    """Strictly validate JPEG/PNG/WebP uploads and BG_MAX_UPLOAD_MB limit for /api/bg routes."""
+    settings = get_settings()
+    ctype = (file.content_type or "").lower().strip()
+    if ctype and ctype not in ALLOWED_MIME_TYPES:
+        raise HTTPException(
+            status_code=415,
+            detail="Unsupported file format. Please upload a JPEG, PNG, or WebP image.",
+        )
+
+    raw_bytes = await file.read()
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+
+    if not ctype:
+        is_jpeg = raw_bytes.startswith(b"\xff\xd8\xff")
+        is_png = raw_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+        is_webp = raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP"
+        if not (is_jpeg or is_png or is_webp):
+            raise HTTPException(
+                status_code=415,
+                detail="Unsupported file format. Please upload a JPEG, PNG, or WebP image.",
+            )
+
+    if len(raw_bytes) > settings.bg_max_upload_bytes:
+        raise HTTPException(
+            status_code=413,
+            detail=f"File exceeds the {settings.bg_max_upload_mb} MB upload limit.",
+        )
+    return raw_bytes
+
+
 def image_response_headers(
     width: int,
     height: int,

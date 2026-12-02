@@ -74,35 +74,51 @@ async function prepareUploadImage(file: File, maxSide = 6000): Promise<File> {
 
 type BgTier = "quick" | "balanced" | "portrait" | "pro" | "ultra";
 
-const TIER_OPTIONS: ReadonlyArray<{
+interface BgStage {
   id: BgTier;
-  title: string;
-  desc: string;
-}> = [
+  name: string;
+  use_for: string;
+  speed: string;
+  best_for?: string[];
+  min_ram_gb?: number;
+  recommended?: boolean;
+}
+
+const FALLBACK_STAGES: ReadonlyArray<BgStage> = [
   {
     id: "quick",
-    title: "Quick Draft (Fastest)",
-    desc: "Instant (~1s) for simple objects or plain backgrounds",
+    name: "Proof",
+    use_for: "Client previews, culling 100 photos",
+    speed: "fastest",
+    recommended: false,
   },
   {
     id: "balanced",
-    title: "Balanced Studio",
-    desc: "Clean cutouts for photos, pets & objects (~2–4s)",
+    name: "Standard",
+    use_for: "Products, pets, everyday photos",
+    speed: "fast",
+    recommended: false,
   },
   {
     id: "portrait",
-    title: "Portrait & People",
-    desc: "Best for faces, people & studio portraits (~2–4s)",
+    name: "Portrait",
+    use_for: "Weddings, studio portraits, hair detail",
+    speed: "medium",
+    recommended: false,
   },
   {
     id: "pro",
-    title: "Pro Quality (Recommended)",
-    desc: "Best all-around: sharp hair, jewelry & product edges (~3–5s)",
+    name: "Studio",
+    use_for: "Final delivery, jewellery, saree, white dress, tricky edges",
+    speed: "thorough",
+    recommended: true,
   },
   {
     id: "ultra",
-    title: "Ultra HD (8 GB+ RAM)",
-    desc: "Max hair detail on 8 GB+ PCs (auto-switches to Pro if low RAM)",
+    name: "Max",
+    use_for: "Large prints, magazine, album covers",
+    speed: "slowest",
+    recommended: false,
   },
 ];
 type ExportFormat = "png" | "jpeg";
@@ -244,6 +260,7 @@ export function BackgroundRemoverStudio() {
   const [resultUrl, setResultUrl] = useState<string | null>(null);
   const [dimensions, setDimensions] = useState<{ w: number; h: number } | null>(null);
 
+  const [stages, setStages] = useState<ReadonlyArray<BgStage>>(FALLBACK_STAGES);
   const [tier, setTier] = useState<BgTier>("pro");
   const [tierUsed, setTierUsed] = useState<string | null>(null);
   const [exportFormat, setExportFormat] = useState<ExportFormat>("png");
@@ -277,6 +294,14 @@ export function BackgroundRemoverStudio() {
 
   useEffect(() => {
     fetch(`${API_BASE}/health`).catch(() => {});
+    fetch(`${API_BASE}/api/bg/stages`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (Array.isArray(data) && data.length > 0) {
+          setStages(data);
+        }
+      })
+      .catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -1063,7 +1088,7 @@ export function BackgroundRemoverStudio() {
                       Removing background at full resolution... ({elapsedSec}s)
                     </p>
                     <p className="text-xs text-zinc-300 mt-1">
-                      Mode: {TIER_OPTIONS.find((m) => m.id === tier)?.title ?? tier}
+                      Stage: {stages.find((s) => s.id === tier)?.name ?? tier}
                     </p>
                   </div>
                 )}
@@ -1203,26 +1228,38 @@ export function BackgroundRemoverStudio() {
                 </div>
               )}
 
-              {/* Model Selection */}
+              {/* Stage Selection */}
               <div>
                 <label className="block text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400 mb-2">
-                  Cutout Quality Mode
+                  Cutout Stage
                 </label>
                 <div className="grid grid-cols-1 gap-2">
-                  {TIER_OPTIONS.map((m) => (
+                  {stages.map((s) => (
                     <button
-                      key={m.id}
+                      key={s.id}
                       type="button"
-                      onClick={() => setTier(m.id)}
+                      onClick={() => setTier(s.id)}
                       className={`text-left rounded-xl border p-3 transition-all ${
-                        tier === m.id
+                        tier === s.id
                           ? "border-violet-500 bg-violet-50/70 dark:bg-violet-950/30"
                           : "border-zinc-200 dark:border-zinc-800 hover:border-zinc-300 dark:hover:border-zinc-700"
                       }`}
                     >
-                      <div className="text-sm font-semibold">{m.title}</div>
-                      <div className="text-xs text-zinc-500 dark:text-zinc-400">
-                        {m.desc}
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <span className="text-sm font-semibold">{s.name}</span>
+                          {s.recommended && (
+                            <span className="rounded-full bg-violet-600/15 px-2 py-0.5 text-[10px] font-semibold text-violet-700 dark:bg-violet-500/20 dark:text-violet-300">
+                              Recommended
+                            </span>
+                          )}
+                        </div>
+                        <span className="text-[11px] font-medium capitalize text-zinc-500 dark:text-zinc-400">
+                          {s.speed}
+                        </span>
+                      </div>
+                      <div className="mt-0.5 truncate text-xs text-zinc-500 dark:text-zinc-400">
+                        {s.use_for}
                       </div>
                     </button>
                   ))}

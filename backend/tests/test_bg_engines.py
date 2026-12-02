@@ -155,3 +155,15 @@ def test_full_resolution_3000x2000_output_each_tier(monkeypatch: pytest.MonkeyPa
     assert out_img.format == "PNG"
     assert out_img.mode == "RGBA"
     assert out_img.size == (3000, 2000)
+
+
+def test_get_bg_stages_endpoint() -> None:
+    client = TestClient(app)
+    resp = client.get("/api/bg/stages")
+    assert resp.status_code == 200
+    stages = resp.json()
+    assert [s["id"] for s in stages] == ["quick", "balanced", "portrait", "pro", "ultra"]
+    assert [s["name"] for s in stages] == ["Proof", "Standard", "Portrait", "Studio", "Max"]
+    studio = next(s for s in stages if s["id"] == "pro")
+    assert studio["recommended"] is True
+    assert "use_for" in studio and "speed" in studio and "min_ram_gb" in studio

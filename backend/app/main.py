@@ -7,7 +7,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import get_settings
-from app.routers import health_router, image_tools_router, media_gen_router
+from app.routers import bg_studio_router, health_router, image_tools_router, media_gen_router
 from app.services.admin_metrics import record_tool_error, record_tool_run
 from app.services.cleanup import periodic_cleanup_loop, purge_expired_files
 
@@ -51,6 +51,7 @@ app.add_middleware(
 )
 
 app.include_router(health_router)
+app.include_router(bg_studio_router)
 app.include_router(image_tools_router)
 app.include_router(media_gen_router)
 
