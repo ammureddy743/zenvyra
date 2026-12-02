@@ -254,6 +254,7 @@ export function BackgroundRemoverStudio() {
   const batchFileInputRef = useRef<HTMLInputElement>(null);
   const bgFileInputRef = useRef<HTMLInputElement>(null);
   const batchItemsRef = useRef<BatchItem[]>([]);
+  const suggestSeqRef = useRef(0);
 
   const [file, setFile] = useState<File | null>(null);
   const [originalUrl, setOriginalUrl] = useState<string | null>(null);
@@ -262,6 +263,7 @@ export function BackgroundRemoverStudio() {
 
   const [stages, setStages] = useState<ReadonlyArray<BgStage>>(FALLBACK_STAGES);
   const [tier, setTier] = useState<BgTier>("pro");
+  const [suggestedNote, setSuggestedNote] = useState<string | null>(null);
   const [tierUsed, setTierUsed] = useState<string | null>(null);
   const [exportFormat, setExportFormat] = useState<ExportFormat>("png");
 
@@ -414,6 +416,7 @@ export function BackgroundRemoverStudio() {
     (selected: File) => {
       setErrorMsg(null);
       setQualityWarning(null);
+      setSuggestedNote(null);
       setResultUrl(null);
       setProcessingMs(null);
       setStudioView("compare");
@@ -444,8 +447,38 @@ export function BackgroundRemoverStudio() {
 
       setFile(selected);
       setOriginalUrl(objectUrl);
+
+      const seq = ++suggestSeqRef.current;
+      void (async () => {
+        try {
+          const suggestFile = await prepareUploadImage(selected, 1024);
+          const fd = new FormData();
+          fd.append("file", suggestFile);
+          const res = await fetch(`${API_BASE}/api/bg/suggest`, {
+            method: "POST",
+            body: fd,
+          });
+          if (!res.ok) return;
+          const data = (await res.json()) as {
+            suggested_tier?: BgTier;
+            reason?: string;
+          };
+          if (suggestSeqRef.current !== seq || !data?.suggested_tier) return;
+          const valid = stages.some((s) => s.id === data.suggested_tier);
+          if (!valid) return;
+          const stageName =
+            stages.find((s) => s.id === data.suggested_tier)?.name ??
+            data.suggested_tier;
+          setTier(data.suggested_tier);
+          setSuggestedNote(
+            `Suggested: ${stageName}${data.reason ? ` (${data.reason})` : ""}`
+          );
+        } catch {
+          // keep current stage on suggestion failure
+        }
+      })();
     },
-    []
+    [stages]
   );
 
   const handleSampleClick = async (sample: (typeof SAMPLES)[number]) => {
@@ -796,6 +829,7 @@ export function BackgroundRemoverStudio() {
     setErrorMsg(null);
     setProcessingMs(null);
     setTierUsed(null);
+    setSuggestedNote(null);
     setFeather(0);
     setSmooth(0);
     setShiftEdge(0);
@@ -1230,9 +1264,16 @@ export function BackgroundRemoverStudio() {
 
               {/* Stage Selection */}
               <div>
-                <label className="block text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400 mb-2">
-                  Cutout Stage
-                </label>
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                  <label className="block text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
+                    Cutout Stage
+                  </label>
+                  {suggestedNote && (
+                    <span className="text-[11px] font-medium text-violet-600 dark:text-violet-300">
+                      {suggestedNote}
+                    </span>
+                  )}
+                </div>
                 <div className="grid grid-cols-1 gap-2">
                   {stages.map((s) => (
                     <button

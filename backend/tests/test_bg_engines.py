@@ -167,3 +167,59 @@ def test_get_bg_stages_endpoint() -> None:
     studio = next(s for s in stages if s["id"] == "pro")
     assert studio["recommended"] is True
     assert "use_for" in studio and "speed" in studio and "min_ram_gb" in studio
+
+
+def test_suggest_bg_stage_portrait_and_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Build synthetic image with skin-colored upper oval so YCbCr skin rule triggers portrait
+    h, w = 200, 200
+    yy, xx = np.mgrid[:h, :w]
+    subj = ((xx - 100) ** 2 / 45 ** 2 + (yy - 100) ** 2 / 70 ** 2) < 1
+    img_rgb = np.full((h, w, 3), 235, dtype=np.uint8)
+    img_rgb[subj & (yy < 100)] = (210, 155, 120)
+    img_rgb[subj & (yy >= 100)] = (25, 55, 110)
+    buf = io.BytesIO()
+    Image.fromarray(img_rgb, mode="RGB").save(buf, format="PNG")
+    raw = buf.getvalue()
+
+    def fake_seg_skin(im: Image.Image, model: str, max_side: int) -> np.ndarray:
+        sw, sh = im.size
+        m = Image.fromarray((subj.astype(np.float32)), mode="F").resize((sw, sh), Image.Resampling.BILINEAR)
+        return np.asarray(m, dtype=np.float32)
+
+    monkeypatch.setattr(models, "segment", fake_seg_skin)
+    client = TestClient(app)
+    r = client.post("/api/bg/suggest", files={"file": ("face.png", raw, "image/png")})
+    assert r.status_code == 200
+    assert r.json()["suggested_tier"] == "portrait"
+
+    # Non-image MIME rejected with 415
+    bad = client.post("/api/bg/suggest", files={"file": ("note.txt", b"hello", "text/plain")})
+    assert bad.status_code == 415
+
+    # Fine semi-transparent border triggers pro
+    img_neutral = np.full((h, w, 3), 235, dtype=np.uint8)
+    img_neutral[subj] = (30, 50, 90)
+    buf2 = io.BytesIO()
+    Image.fromarray(img_neutral, mode="RGB").save(buf2, format="PNG")
+    soft = ndi.gaussian_filter(subj.astype(np.float32), 2.5)
+
+    def fake_seg_soft(im: Image.Image, model: str, max_side: int) -> np.ndarray:
+        sw, sh = im.size
+        m = Image.fromarray(soft, mode="F").resize((sw, sh), Image.Resampling.BILINEAR)
+        return np.asarray(m, dtype=np.float32)
+
+    monkeypatch.setattr(models, "segment", fake_seg_soft)
+    r_pro = client.post("/api/bg/suggest", files={"file": ("hair.png", buf2.getvalue(), "image/png")})
+    assert r_pro.status_code == 200
+    assert r_pro.json()["suggested_tier"] == "pro"
+
+    # Crisp edge neutral object triggers balanced
+    def fake_seg_crisp(im: Image.Image, model: str, max_side: int) -> np.ndarray:
+        sw, sh = im.size
+        m = Image.fromarray(subj.astype(np.float32), mode="F").resize((sw, sh), Image.Resampling.NEAREST)
+        return np.asarray(m, dtype=np.float32)
+
+    monkeypatch.setattr(models, "segment", fake_seg_crisp)
+    r_bal = client.post("/api/bg/suggest", files={"file": ("box.png", buf2.getvalue(), "image/png")})
+    assert r_bal.status_code == 200
+    assert r_bal.json()["suggested_tier"] == "balanced"
