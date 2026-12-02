@@ -128,6 +128,7 @@ type BatchStatus = "queued" | "processing" | "success" | "failed";
 interface BatchItem {
   id: string;
   file: File;
+  thumbUrl?: string;
   status: BatchStatus;
   resultUrl?: string;
   error?: string;
@@ -315,6 +316,7 @@ export function BackgroundRemoverStudio() {
   useEffect(() => () => {
     batchItemsRef.current.forEach((item) => {
       if (item.resultUrl) URL.revokeObjectURL(item.resultUrl);
+      if (item.thumbUrl) URL.revokeObjectURL(item.thumbUrl);
     });
   }, []);
 
@@ -510,8 +512,8 @@ export function BackgroundRemoverStudio() {
   const selectBatchFiles = (files: FileList | null) => {
     if (!files?.length) return;
     const selected = Array.from(files);
-    if (selected.length > 20) {
-      setErrorMsg("Choose up to 20 images per batch.");
+    if (selected.length > 50) {
+      setErrorMsg("Choose up to 50 images per batch.");
       return;
     }
 
@@ -526,6 +528,7 @@ export function BackgroundRemoverStudio() {
         valid.push({
           id: `${selectedFile.name}-${selectedFile.lastModified}-${index}`,
           file: selectedFile,
+          thumbUrl: URL.createObjectURL(selectedFile),
           status: "queued",
         });
       }
@@ -533,6 +536,7 @@ export function BackgroundRemoverStudio() {
 
     batchItemsRef.current.forEach((item) => {
       if (item.resultUrl) URL.revokeObjectURL(item.resultUrl);
+      if (item.thumbUrl) URL.revokeObjectURL(item.thumbUrl);
     });
     batchItemsRef.current = valid;
     setBatchItems(valid);
@@ -543,44 +547,79 @@ export function BackgroundRemoverStudio() {
     setBatchItems((items) => items.map((current) =>
       current.id === item.id ? { ...current, status: "processing", error: undefined } : current
     ));
+    const maxRetries = 2;
     try {
       const uploadFile = await prepareUploadImage(item.file);
-      const formData = new FormData();
-      formData.append("file", uploadFile);
-      formData.append("tier", tier);
-      formData.append("export_format", "png");
-      formData.append("bg_color", bgColor);
-      formData.append("feather", String(feather));
-      formData.append("smooth", String(smooth));
-      formData.append("shift_edge", String(shiftEdge));
+      let lastError = "Could not process this image.";
 
-      const response = await fetchWithBackendWakeup("/api/v1/remove-background", {
-        method: "POST",
-        body: formData,
-      });
-      if (!response.ok) {
-        const body = await response.json().catch(() => null);
-        throw new Error(body?.detail || "Could not process this image.");
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        const formData = new FormData();
+        formData.append("file", uploadFile);
+        formData.append("tier", tier);
+        formData.append("export_format", "png");
+        formData.append("bg_color", bgColor);
+        formData.append("feather", String(feather));
+        formData.append("smooth", String(smooth));
+        formData.append("shift_edge", String(shiftEdge));
+
+        const controller = new AbortController();
+        const timeoutId = window.setTimeout(() => controller.abort(), 120_000);
+        try {
+          const response = await fetch(`${API_BASE}/api/v1/remove-background`, {
+            method: "POST",
+            body: formData,
+            signal: controller.signal,
+          });
+          window.clearTimeout(timeoutId);
+
+          if ((response.status === 429 || response.status === 503) && attempt < maxRetries) {
+            lastError = `Server busy (HTTP ${response.status})`;
+            await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+            continue;
+          }
+
+          if (!response.ok) {
+            const body = await response.json().catch(() => null);
+            throw new Error(body?.detail || `Could not process this image (HTTP ${response.status}).`);
+          }
+
+          const serverWarning = response.headers.get("X-Quality-Warning");
+          const resolvedTier = response.headers.get("X-Tier-Used");
+          if (resolvedTier && resolvedTier !== tier) {
+            setQualityWarning(
+              serverWarning ||
+                `Requested ${tier} mode was unavailable; used ${resolvedTier} instead.`
+            );
+          } else if (serverWarning) {
+            setQualityWarning(serverWarning);
+          }
+
+          const resultUrl = URL.createObjectURL(await response.blob());
+          consumeCredit();
+          setBatchItems((items) => items.map((current) =>
+            current.id === item.id
+              ? { ...current, status: "success", resultUrl, error: undefined }
+              : current
+          ));
+          return;
+        } catch (err) {
+          window.clearTimeout(timeoutId);
+          const isTimeout = err instanceof DOMException && err.name === "AbortError";
+          lastError = isTimeout
+            ? "Request timed out."
+            : err instanceof Error
+            ? err.message
+            : "Could not process this image.";
+          if (isTimeout && attempt < maxRetries) {
+            await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+            continue;
+          }
+          if (!isTimeout) {
+            throw new Error(lastError);
+          }
+        }
       }
-
-      const serverWarning = response.headers.get("X-Quality-Warning");
-      const tierUsed = response.headers.get("X-Tier-Used");
-      if (tierUsed && tierUsed !== tier) {
-        setQualityWarning(
-          serverWarning ||
-            `Requested ${tier} mode was unavailable; used ${tierUsed} instead.`
-        );
-      } else if (serverWarning) {
-        setQualityWarning(serverWarning);
-      }
-
-      const resultUrl = URL.createObjectURL(await response.blob());
-      consumeCredit();
-      setBatchItems((items) => items.map((current) =>
-        current.id === item.id
-          ? { ...current, status: "success", resultUrl, error: undefined }
-          : current
-      ));
+      throw new Error(lastError);
     } catch (err) {
       const message = err instanceof Error ? err.message : "Could not process this image.";
       setBatchItems((items) => items.map((current) =>
@@ -623,10 +662,17 @@ export function BackgroundRemoverStudio() {
     const completed = batchItems.filter((item) => item.status === "success" && item.resultUrl);
     if (!completed.length) return;
     try {
-      const entries = await Promise.all(completed.map(async (item, index) => ({
-        name: `${String(index + 1).padStart(2, "0")}-${item.file.name.replace(/\.[^/.]+$/, "")}-cutout.png`,
-        data: await fetch(item.resultUrl!).then((response) => response.blob()),
-      })));
+      const usedNames = new Map<string, number>();
+      const entries = await Promise.all(completed.map(async (item) => {
+        const base = item.file.name.replace(/\.[^/.]+$/, "") || "image";
+        const count = usedNames.get(base) ?? 0;
+        usedNames.set(base, count + 1);
+        const filename = count === 0 ? `${base}-cutout.png` : `${base}-${count + 1}-cutout.png`;
+        return {
+          name: filename,
+          data: await fetch(item.resultUrl!).then((response) => response.blob()),
+        };
+      }));
       const zip = await createZip(entries);
       const zipUrl = URL.createObjectURL(zip);
       const link = document.createElement("a");
@@ -925,6 +971,11 @@ export function BackgroundRemoverStudio() {
   if (batchMode) {
     const queuedItems = batchItems.filter((item) => item.status === "queued");
     const completedItems = batchItems.filter((item) => item.status === "success");
+    const failedItems = batchItems.filter((item) => item.status === "failed");
+    const finishedCount = completedItems.length + failedItems.length;
+    const progressPct = batchItems.length
+      ? Math.round((finishedCount / batchItems.length) * 100)
+      : 0;
     return (
       <div className="mx-auto max-w-5xl px-4 py-8 sm:px-6 lg:px-8">
         <div className="mb-6 flex flex-wrap items-center justify-between gap-4">
@@ -933,7 +984,7 @@ export function BackgroundRemoverStudio() {
               <Archive className="h-3.5 w-3.5" /> Batch Background Remover
             </div>
             <h1 className="text-2xl font-bold tracking-tight sm:text-3xl">Process a batch of images</h1>
-            <p className="mt-1 text-sm text-zinc-600 dark:text-zinc-400">Choose up to 20 JPG, PNG, or WebP images, up to 20 MB each. One credit is used for each successful result.</p>
+            <p className="mt-1 text-sm text-zinc-600 dark:text-zinc-400">Choose up to 50 JPG, PNG, or WebP images. Uses your selected stage and edge refinement settings sequentially.</p>
           </div>
           <button type="button" onClick={() => setBatchMode(false)} className="rounded-xl border border-zinc-200 px-3.5 py-2 text-xs font-medium transition-colors hover:bg-zinc-100 dark:border-zinc-800 dark:hover:bg-zinc-900">Single image mode</button>
         </div>
@@ -948,31 +999,73 @@ export function BackgroundRemoverStudio() {
                 Available credits: {isUnlimited ? "Unlimited (Dev)" : credits}
               </span>
               <span className="ml-2 text-zinc-500 dark:text-zinc-400">
-                {batchItems.length}/20 images selected
+                {batchItems.length}/50 images selected
               </span>
             </div>
-            <button type="button" disabled={isBatchProcessing} onClick={() => batchFileInputRef.current?.click()} className="inline-flex min-h-10 items-center gap-2 rounded-xl bg-violet-600 px-4 text-sm font-semibold text-white transition hover:bg-violet-500 disabled:opacity-50"><ImagePlus className="h-4 w-4" />{batchItems.length ? "Choose images" : "Choose up to 20 images"}</button>
+            <button type="button" disabled={isBatchProcessing} onClick={() => batchFileInputRef.current?.click()} className="inline-flex min-h-10 items-center gap-2 rounded-xl bg-violet-600 px-4 text-sm font-semibold text-white transition hover:bg-violet-500 disabled:opacity-50"><ImagePlus className="h-4 w-4" />{batchItems.length ? "Choose images" : "Choose up to 50 images"}</button>
+          </div>
+
+          {/* Batch Stage Selector */}
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-200 bg-zinc-50/60 p-3 text-xs dark:border-zinc-800 dark:bg-zinc-950/40">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="font-semibold text-zinc-600 dark:text-zinc-300 mr-1">Stage:</span>
+              {stages.map((s) => (
+                <button
+                  key={s.id}
+                  type="button"
+                  disabled={isBatchProcessing}
+                  onClick={() => setTier(s.id)}
+                  className={`rounded-lg border px-2.5 py-1 font-medium transition-colors disabled:opacity-50 ${
+                    tier === s.id
+                      ? "border-violet-500 bg-violet-600 text-white"
+                      : "border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300"
+                  }`}
+                >
+                  {s.name}
+                </button>
+              ))}
+            </div>
+            <span className="text-zinc-500 dark:text-zinc-400">
+              Edges: Feather {feather}px · Smooth {smooth} · Shift {shiftEdge > 0 ? `+${shiftEdge}` : shiftEdge}px
+            </span>
           </div>
 
           {batchItems.length > 0 ? <>
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-xs text-zinc-600 dark:text-zinc-400">
+                <span>Queue progress: {finishedCount}/{batchItems.length} finished ({completedItems.length} done{failedItems.length ? `, ${failedItems.length} failed` : ""})</span>
+                <span className="font-mono font-medium">{progressPct}%</span>
+              </div>
+              <div role="progressbar" aria-valuenow={progressPct} aria-valuemin={0} aria-valuemax={100} className="h-2 overflow-hidden rounded-full bg-zinc-200 dark:bg-zinc-800">
+                <div className="h-full rounded-full bg-gradient-to-r from-violet-600 to-cyan-500 transition-all duration-300" style={{ width: `${progressPct}%` }} />
+              </div>
+            </div>
+
             <ul className="divide-y divide-zinc-200 rounded-xl border border-zinc-200 dark:divide-zinc-800 dark:border-zinc-800">
               {batchItems.map((item) => <li key={item.id} className="flex flex-wrap items-center gap-3 p-3 sm:p-4">
+                {item.thumbUrl && (
+                  <img
+                    src={item.resultUrl || item.thumbUrl}
+                    alt={item.file.name}
+                    className="h-11 w-11 shrink-0 rounded-lg border border-zinc-200 object-cover bg-checkerboard dark:border-zinc-700"
+                  />
+                )}
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-2 text-sm font-medium">
                     <span className="truncate">{item.file.name}</span>
-                    {item.status === "queued" && <span className="shrink-0 text-xs text-zinc-500">Queued</span>}
-                    {item.status === "processing" && <span className="shrink-0 text-xs text-violet-600 dark:text-violet-300" role="status">Processing…</span>}
-                    {item.status === "success" && <span className="shrink-0 text-xs text-emerald-600 dark:text-emerald-400">Complete</span>}
-                    {item.status === "failed" && <span className="shrink-0 text-xs text-rose-600 dark:text-rose-400">Failed</span>}
+                    {item.status === "queued" && <span className="shrink-0 rounded-full bg-zinc-100 px-2 py-0.5 text-[11px] text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">Waiting</span>}
+                    {item.status === "processing" && <span className="shrink-0 rounded-full bg-violet-100 px-2 py-0.5 text-[11px] text-violet-700 dark:bg-violet-950/60 dark:text-violet-300" role="status">Processing…</span>}
+                    {item.status === "success" && <span className="shrink-0 rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">Done</span>}
+                    {item.status === "failed" && <span className="shrink-0 rounded-full bg-rose-100 px-2 py-0.5 text-[11px] text-rose-700 dark:bg-rose-950/60 dark:text-rose-300">Failed</span>}
                   </div>
                   <div className="mt-1 text-xs text-zinc-500">{(item.file.size / (1024 * 1024)).toFixed(2)} MB</div>
-                  {item.status === "processing" && <div role="progressbar" aria-label={`Processing ${item.file.name}`} aria-valuemin={0} aria-valuemax={100} className="mt-2 h-1.5 overflow-hidden rounded-full bg-violet-100 dark:bg-violet-950"><div className="h-full w-2/3 animate-pulse rounded-full bg-violet-600" /></div>}
                   {item.error && <p className="mt-1 text-xs text-rose-600 dark:text-rose-400">{item.error}</p>}
                 </div>
                 {item.status === "success" && <button type="button" onClick={() => downloadBatchItem(item)} className="rounded-lg border border-zinc-200 px-3 py-2 text-xs font-medium hover:bg-zinc-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-violet-500 dark:border-zinc-700 dark:hover:bg-zinc-800"><Download className="mr-1 inline h-3.5 w-3.5" />Download</button>}
                 {item.status === "failed" && <button type="button" disabled={isBatchProcessing || credits < 1} onClick={() => retryBatchItem(item)} className="rounded-lg border border-zinc-200 px-3 py-2 text-xs font-medium hover:bg-zinc-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-violet-500 disabled:opacity-50 dark:border-zinc-700 dark:hover:bg-zinc-800"><RefreshCw className="mr-1 inline h-3.5 w-3.5" />Retry</button>}
                 {!isBatchProcessing && item.status !== "processing" && <button type="button" onClick={() => {
                   if (item.resultUrl) URL.revokeObjectURL(item.resultUrl);
+                  if (item.thumbUrl) URL.revokeObjectURL(item.thumbUrl);
                   const remaining = batchItemsRef.current.filter((entry) => entry.id !== item.id);
                   batchItemsRef.current = remaining;
                   setBatchItems(remaining);
@@ -981,10 +1074,11 @@ export function BackgroundRemoverStudio() {
             </ul>
             <div className="flex flex-wrap items-center gap-3">
               <button type="button" disabled={isBatchProcessing || !queuedItems.length} onClick={() => void runBatch(queuedItems)} className="min-h-11 rounded-xl bg-gradient-to-r from-violet-600 via-fuchsia-600 to-cyan-600 px-5 text-sm font-semibold text-white shadow-sm transition-opacity hover:opacity-95 disabled:cursor-not-allowed disabled:opacity-50">{isBatchProcessing ? "Processing batch…" : `Remove backgrounds (${queuedItems.length})`}</button>
-              {completedItems.length > 0 && <button type="button" onClick={() => void downloadBatchZip()} className="inline-flex min-h-11 items-center gap-2 rounded-xl border border-zinc-200 px-4 text-sm font-semibold hover:bg-zinc-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-violet-500 dark:border-zinc-700 dark:hover:bg-zinc-800"><Archive className="h-4 w-4" />Download all ({completedItems.length}) as ZIP</button>}
+              {completedItems.length > 0 && <button type="button" onClick={() => void downloadBatchZip()} className="inline-flex min-h-11 items-center gap-2 rounded-xl border border-zinc-200 px-4 text-sm font-semibold hover:bg-zinc-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-violet-500 dark:border-zinc-700 dark:hover:bg-zinc-800"><Archive className="h-4 w-4" />Download all (ZIP)</button>}
+              {failedItems.length > 0 && <button type="button" disabled={isBatchProcessing || credits < failedItems.length} onClick={() => void runBatch(failedItems)} className="inline-flex min-h-11 items-center gap-2 rounded-xl border border-rose-300 bg-rose-50 px-4 text-sm font-semibold text-rose-700 hover:bg-rose-100 disabled:opacity-50 dark:border-rose-800 dark:bg-rose-950/40 dark:text-rose-200"><RefreshCw className="h-4 w-4" />Retry failed ({failedItems.length})</button>}
             </div>
-            <p className="text-xs text-zinc-500 dark:text-zinc-400">Processing is sequential. Failed images do not use a credit; retries use a credit if successful.</p>
-          </> : <div className="rounded-xl border border-dashed border-zinc-300 p-8 text-center text-sm text-zinc-500 dark:border-zinc-700">Select images to start your batch. Your originals stay on this device.</div>}
+            <p className="text-xs text-zinc-500 dark:text-zinc-400">Processing is sequential (with up to 2 automatic retries on busy/timeout). Failed images do not use a credit.</p>
+          </> : <div className="rounded-xl border border-dashed border-zinc-300 p-8 text-center text-sm text-zinc-500 dark:border-zinc-700">Select up to 50 images to start your batch. Your originals stay on this device.</div>}
         </div>
       </div>
     );
