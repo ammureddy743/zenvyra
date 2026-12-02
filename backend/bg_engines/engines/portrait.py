@@ -1,0 +1,31 @@
+from __future__ import annotations
+
+import numpy as np
+from PIL import Image
+
+from .. import models
+from ..common import (analyze, decontaminate, defringe_light_bg, keep_main_subject,
+                      refine_with_matting, remove_specks, safe_step)
+from .base import Engine, EngineOutput
+
+
+class PortraitEngine(Engine):
+    """People. Person-trained model + matting + (adaptive) light-wall hair cleanup."""
+
+    tier = "portrait"
+    label = "Portrait & People"
+    min_ram_gb = 1.2
+
+    def run(self, img: Image.Image) -> EngineOutput:
+        log: list[str] = []
+        rgb = np.asarray(img.convert("RGB"), dtype=np.float32) / 255.0
+        mask = models.segment(img, "u2net_human_seg", 1024)
+        models.free()
+        stats = analyze(rgb, mask)
+        log.append(f"analysis: {stats}")
+        alpha = refine_with_matting(rgb, mask, work_side=1400)
+        rgb, alpha = defringe_light_bg(rgb, alpha, stats, log)   # skips itself when not needed
+        alpha = safe_step("remove_specks", alpha, lambda a: remove_specks(a, 0.02), 0.10, log)
+        alpha = safe_step("keep_main_subject", alpha, lambda a: keep_main_subject(a, rgb, 0.10, log), 0.35, log)
+        rgb = decontaminate(rgb, alpha)
+        return EngineOutput(rgb, alpha, "u2net_human_seg", log)

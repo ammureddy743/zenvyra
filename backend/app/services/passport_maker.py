@@ -6,7 +6,8 @@ from typing import Literal
 import numpy as np
 from PIL import Image, ImageFilter, ImageOps
 
-from app.services.bg_remover import _fallback_edge_cleanup, get_rembg_session
+from bg_engines import _LOCK as BG_LOCK, models as bg_models
+from bg_engines.common import decontaminate
 
 PassportPreset = Literal["us-2x2", "eu-35x45", "uk-35x45", "india-35x45"]
 ExportFormat = Literal["png", "jpeg"]
@@ -50,25 +51,19 @@ def process_passport_photo(
     export_format: ExportFormat = "png",
 ) -> PassportPhotoResult:
     """Remove background, auto-crop to official passport dimensions, and optionally tile 4x6 sheet."""
-    from rembg import remove
-
     started = time.perf_counter()
 
     original = ImageOps.exif_transpose(Image.open(BytesIO(raw_bytes))).convert("RGBA")
     # Bound input to 1280px max side before segmentation (passport output is <= 600px, saves RAM & time)
     if max(original.width, original.height) > 1280:
         original.thumbnail((1280, 1280), Image.Resampling.LANCZOS)
-    session = get_rembg_session("u2netp")
-    cutout = remove(original, session=session, post_process_mask=False)
-    if isinstance(cutout, Image.Image):
-        cutout = cutout.convert("RGBA")
-    elif isinstance(cutout, np.ndarray):
-        cutout = Image.fromarray(cutout).convert("RGBA")
-    else:
-        cutout = Image.open(BytesIO(cutout)).convert("RGBA")
+    with BG_LOCK:
+        try:
+            alpha_f32 = bg_models.segment(original, "u2netp", 1280)
+        finally:
+            bg_models.free()
     raw_rgb_f32 = np.array(original.convert("RGB"), dtype=np.float32) / 255.0
-    raw_alpha_f32 = np.array(cutout.split()[3], dtype=np.float32) / 255.0
-    fg_f32, alpha_f32 = _fallback_edge_cleanup(raw_rgb_f32, raw_alpha_f32)
+    fg_f32 = decontaminate(raw_rgb_f32, alpha_f32)
     rgba_u8 = np.dstack([
         np.clip(np.rint(fg_f32 * 255.0), 0, 255).astype(np.uint8),
         np.clip(np.rint(alpha_f32 * 255.0), 0, 255).astype(np.uint8),

@@ -1,0 +1,27 @@
+from __future__ import annotations
+
+import numpy as np
+from PIL import Image
+
+from .. import models
+from ..common import decontaminate, keep_main_subject, refine_with_matting, remove_specks, safe_step
+from .base import Engine, EngineOutput
+
+
+class BalancedEngine(Engine):
+    """Photos, pets, objects. Model + matting on the uncertain edge + background-object cleanup."""
+
+    tier = "balanced"
+    label = "Balanced Studio"
+    min_ram_gb = 1.0
+
+    def run(self, img: Image.Image) -> EngineOutput:
+        log: list[str] = []
+        rgb = np.asarray(img.convert("RGB"), dtype=np.float32) / 255.0
+        mask = models.segment(img, "isnet-general-use", 1024)
+        models.free()
+        alpha = refine_with_matting(rgb, mask, work_side=1200)
+        alpha = safe_step("remove_specks", alpha, lambda a: remove_specks(a, 0.02), 0.10, log)
+        alpha = safe_step("keep_main_subject", alpha, lambda a: keep_main_subject(a, rgb, 0.10, log), 0.35, log)
+        rgb = decontaminate(rgb, alpha)
+        return EngineOutput(rgb, alpha, "isnet-general-use", log)

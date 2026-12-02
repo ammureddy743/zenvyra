@@ -6,8 +6,8 @@ from app.services.admin_metrics import (
     get_admin_metrics,
     record_login_event,
 )
+from bg_engines.engines import ENGINES
 from app.services.auth_store import authenticate_user, register_user
-from app.services.bg_remover import SUPPORTED_MODELS
 
 router = APIRouter(tags=["Health & Discovery"])
 settings = get_settings()
@@ -41,7 +41,8 @@ async def list_tools():
                 "id": "background-remover",
                 "name": "Background Remover",
                 "status": "active",
-                "models": SUPPORTED_MODELS,
+                "models": {tier: engine.label for tier, engine in ENGINES.items()},
+                "tiers": {tier: engine.label for tier, engine in ENGINES.items()},
             },
             {"id": "upscaler", "name": "Image Upscaler", "status": "active"},
             {"id": "object-remover", "name": "Object Remover", "status": "active"},

@@ -13,13 +13,15 @@ RUN pip install --no-cache-dir -r requirements.txt
 RUN python -c "from rembg import new_session; new_session('u2netp')"
 
 COPY app ./app
+COPY bg_engines ./bg_engines
 
 ENV PYTHONUNBUFFERED=1
 ENV OMP_NUM_THREADS=1
 ENV OPENBLAS_NUM_THREADS=1
 ENV NUMBA_CACHE_DIR=/tmp/numba_cache
+ENV WEB_CONCURRENCY=1
 ENV PORT=8000
 
 EXPOSE 8000
 
-CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}"]
+CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1"]

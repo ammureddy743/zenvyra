@@ -1,13 +1,13 @@
 import logging
-from typing import Literal
+from typing import Literal, cast
 
 from fastapi import APIRouter, File, Form, HTTPException, Response, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from PIL import UnidentifiedImageError
 
+from bg_engines import Tier, UI_TO_TIER, process_background_removal
 from app.config import get_settings
 from app.routers.deps import image_response_headers, read_and_validate_image
-from app.services.bg_remover import process_background_removal
 from app.services.object_remover import process_object_removal
 from app.services.passport_maker import PassportPreset, process_passport_photo
 from app.services.photo_restorer import process_photo_restoration
@@ -17,31 +17,62 @@ logger = logging.getLogger("zenvyra.api.image_tools")
 settings = get_settings()
 router = APIRouter(prefix=settings.api_v1_prefix, tags=["Image Editing Tools"])
 
+LEGACY_MODEL_TO_TIER: dict[str, Tier] = {
+    "isnet-general-use": "pro",
+    "u2net": "balanced",
+    "u2net_human_seg": "portrait",
+    "u2netp": "quick",
+    "birefnet-general": "ultra",
+    "birefnet-portrait": "ultra",
+}
+
+_TIER_LOOKUP: dict[str, Tier] = {
+    "quick": "quick",
+    "balanced": "balanced",
+    "portrait": "portrait",
+    "pro": "pro",
+    "ultra": "ultra",
+    **cast(dict[str, Tier], UI_TO_TIER),
+    **LEGACY_MODEL_TO_TIER,
+}
+
+
+def _resolve_tier(tier: str | None, model: str | None) -> Tier:
+    raw = (tier if tier is not None and tier.strip() else model)
+    if raw is None or not raw.strip():
+        default_key = settings.default_bg_model.strip()
+        return _TIER_LOOKUP.get(default_key, "pro")
+    resolved = _TIER_LOOKUP.get(raw.strip())
+    if resolved is None:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"Unsupported tier or model {raw!r}. "
+                "Use quick, balanced, portrait, pro, or ultra."
+            ),
+        )
+    return resolved
+
 
 @router.post("/remove-background")
 async def remove_background(
     file: UploadFile = File(...),
-    model: Literal[
-        "isnet-general-use",
-        "u2net",
-        "u2net_human_seg",
-        "u2netp",
-        "birefnet-general",
-        "birefnet-portrait",
-    ] = Form("isnet-general-use"),
+    tier: str | None = Form(None),
+    model: str | None = Form(None),
     export_format: Literal["png", "jpeg"] = Form("png"),
     bg_color: str = Form("#ffffff"),
     feather: float = Form(0.0),
     smooth: float = Form(0.0),
     shift_edge: int = Form(0),
 ):
+    resolved_tier = _resolve_tier(tier, model)
     raw_bytes = await read_and_validate_image(file)
 
     try:
         result = await run_in_threadpool(
             process_background_removal,
             raw_bytes=raw_bytes,
-            model_name=model,
+            tier=resolved_tier,
             export_format=export_format,
             bg_color=bg_color,
             feather=max(0.0, min(feather, 20.0)),
@@ -60,7 +91,10 @@ async def remove_background(
             detail="AI processing failed. Please try again or switch models.",
         )
 
-    extra = {"X-Model-Used": result.model_used}
+    extra = {
+        "X-Model-Used": result.model_used,
+        "X-Tier-Used": result.tier_used,
+    }
     if result.quality_warning:
         extra["X-Quality-Warning"] = result.quality_warning
 

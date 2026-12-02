@@ -1,0 +1,261 @@
+"""Shared building blocks. Every function is photo-agnostic and works on float32 [0, 1] arrays."""
+from __future__ import annotations
+
+import gc
+import os
+from typing import Callable
+
+import numpy as np
+from PIL import Image
+from scipy import ndimage as ndi
+
+
+# ----------------------------------------------------------------------------- basics
+def resize_f32(arr: np.ndarray, size: tuple[int, int]) -> np.ndarray:
+    """Resize a float32 [0,1] array (2D or HxWx3) to (w, h) without uint8 quantization."""
+    if arr.shape[1] == size[0] and arr.shape[0] == size[1]:
+        return arr
+    if arr.ndim == 2:
+        out = Image.fromarray(arr.astype(np.float32), mode="F").resize(size, Image.Resampling.BICUBIC)
+        return np.clip(np.asarray(out, dtype=np.float32), 0.0, 1.0)
+    chans = [resize_f32(arr[:, :, c], size) for c in range(arr.shape[2])]
+    return np.stack(chans, axis=2)
+
+
+def luma(rgb: np.ndarray) -> np.ndarray:
+    return 0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]
+
+
+def chroma(rgb: np.ndarray) -> np.ndarray:
+    return rgb.max(axis=-1) - rgb.min(axis=-1)
+
+
+def small_side(shape: tuple[int, int], target: int = 800) -> tuple[float, tuple[int, int]]:
+    """Scale factor + (w, h) for a cheap working copy."""
+    s = min(1.0, target / float(max(shape)))
+    return s, (max(1, round(shape[1] * s)), max(1, round(shape[0] * s)))
+
+
+def available_ram_gb() -> float:
+    """Best-effort available RAM, respecting container (cgroup) limits."""
+    avail = 8.0
+    try:
+        if os.path.exists("/proc/meminfo"):
+            with open("/proc/meminfo") as f:
+                for line in f:
+                    if line.startswith("MemAvailable:"):
+                        avail = float(line.split()[1]) / 1024 ** 2
+        for lim, use in (
+            ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current"),
+            ("/sys/fs/cgroup/memory/memory.limit_in_bytes", "/sys/fs/cgroup/memory/memory.usage_in_bytes"),
+        ):
+            if os.path.exists(lim) and os.path.exists(use):
+                raw = open(lim).read().strip()
+                if raw.isdigit() and int(raw) < (1 << 50):
+                    avail = min(avail, (int(raw) - int(open(use).read().strip())) / 1024 ** 3)
+                break
+    except Exception:
+        pass
+    return avail
+
+
+def free_memory() -> None:
+    gc.collect()
+
+
+# ----------------------------------------------------------------------------- safety guard
+def safe_step(
+    name: str,
+    alpha: np.ndarray,
+    fn: Callable[[np.ndarray], np.ndarray],
+    max_removed: float,
+    log: list[str],
+) -> np.ndarray:
+    """Run a destructive cleanup step; revert it if it removes too much of the subject."""
+    try:
+        after = fn(alpha)
+    except Exception as exc:  # never let a cleanup step kill the request
+        log.append(f"{name}: FAILED ({exc!r}) -> skipped")
+        return alpha
+    removed = float(np.clip(alpha - after, 0, None).sum()) / max(float(alpha.sum()), 1e-6)
+    if removed > max_removed:
+        log.append(f"{name}: reverted (would remove {removed:.0%} > {max_removed:.0%})")
+        return alpha
+    log.append(f"{name}: ok (removed {removed:.1%})")
+    return after
+
+
+# ----------------------------------------------------------------------------- analysis
+def analyze(rgb: np.ndarray, mask: np.ndarray) -> dict:
+    """Cheap facts about the photo that drive adaptive steps."""
+    lum = luma(rgb)
+    bg = mask < 0.02
+    if bg.sum() < 200:
+        bg = mask <= np.percentile(mask, 10)
+    core = mask > 0.97
+    edge = core & ~ndi.binary_erosion(core, iterations=max(3, round(0.01 * min(mask.shape))))
+    return {
+        "bg_luma": float(np.median(lum[bg])) if bg.any() else 0.5,
+        "edge_luma": float(np.median(lum[edge])) if edge.any() else 0.5,
+        "area_frac": float((mask > 0.5).mean()),
+    }
+
+
+# ----------------------------------------------------------------------------- matting
+def refine_with_matting(rgb: np.ndarray, mask: np.ndarray, work_side: int = 1400) -> np.ndarray:
+    """Closed-form matting on the uncertain band. Falls back to the model mask if unavailable."""
+    try:
+        import pymatting
+    except Exception:
+        return mask
+    h, w = mask.shape
+    s = min(1.0, work_side / float(max(h, w)))
+    size = (max(1, round(w * s)), max(1, round(h * s)))
+    m = resize_f32(mask, size)
+    img = resize_f32(rgb, size).astype(np.float64)
+    r_in = max(3, round(0.012 * min(m.shape)))
+    r_out = max(4, round(0.016 * min(m.shape)))
+    fg = ndi.binary_erosion(m >= 0.92, iterations=r_in)
+    bg = ~ndi.binary_dilation(m > 0.04, iterations=r_out)
+    tri = np.full(m.shape, 0.5, dtype=np.float64)
+    tri[bg] = 0.0
+    tri[fg] = 1.0
+    unknown = float((tri == 0.5).mean())
+    if not fg.any() or not bg.any() or unknown <= 0 or unknown > 0.6:
+        return mask
+    try:
+        a = pymatting.estimate_alpha_cf(
+            img, tri, preconditioner=pymatting.jacobi, cg_kwargs={"maxiter": 2500, "rtol": 3e-4}
+        )
+    except Exception:
+        return mask
+    a = np.clip(a, 0, 1).astype(np.float32)
+    return resize_f32(a, (w, h))
+
+
+# ----------------------------------------------------------------------------- colour cleanup
+def decontaminate(rgb: np.ndarray, alpha: np.ndarray, strength: float = 0.75) -> np.ndarray:
+    """Edge pixels take the colour of the nearest solid subject pixel (removes old-background spill)."""
+    solid = alpha > 0.97
+    solid = ndi.binary_erosion(solid, iterations=1) if ndi.binary_erosion(solid, iterations=1).any() else solid
+    if not solid.any():
+        return rgb
+    idx = ndi.distance_transform_edt(~solid, return_distances=False, return_indices=True)
+    nearest = rgb[idx[0], idx[1]]
+    band = ((alpha > 0.01) & (alpha < 0.97)).astype(np.float32)
+    w = (strength * (1.0 - alpha) * band)[..., None]
+    return (1.0 - w) * rgb + w * nearest
+
+
+def defringe_light_bg(rgb: np.ndarray, alpha: np.ndarray, stats: dict, log: list[str]):
+    """Dark hair/edges over a LIGHT wall: solve alpha by difference matting. Skips itself otherwise."""
+    if not (stats["bg_luma"] > 0.55 and stats["edge_luma"] < 0.45):
+        log.append("defringe_light_bg: skipped (not dark-edge-on-light-bg)")
+        return rgb, alpha
+    lum = luma(rgb)
+    core = ndi.binary_erosion(alpha > 0.97, iterations=3) & (lum < 0.30) & (chroma(rgb) < 0.20)
+    if core.sum() < 200:
+        log.append("defringe_light_bg: skipped (no dark core)")
+        return rgb, alpha
+    idx = ndi.distance_transform_edt(~core, return_distances=False, return_indices=True)
+    hair_rgb = rgb[idx[0], idx[1]]
+    hair_lum = np.clip(luma(hair_rgb), 0.02, 0.30)
+    bg_lum = stats["bg_luma"]
+    a_diff = np.clip((bg_lum - lum) / np.maximum(bg_lum - hair_lum, 0.25), 0, 1)
+    band = (alpha > 0.03) & (alpha < 0.97)
+    warm = rgb[..., 0] - rgb[..., 2]
+    eligible = band & (chroma(rgb) < 0.18) & (warm < 0.02) & (lum > 0.25)  # skin/gold/flowers are warm/colourful
+    w = ndi.gaussian_filter(eligible.astype(np.float32), 1.0)
+    new_alpha = (1 - w) * alpha + w * np.minimum(alpha, a_diff)
+    new_rgb = (1 - w[..., None]) * rgb + w[..., None] * hair_rgb
+    log.append(f"defringe_light_bg: ran on {int(eligible.sum())} px")
+    return new_rgb.astype(np.float32), new_alpha.astype(np.float32)
+
+
+# ----------------------------------------------------------------------------- object cleanup
+def remove_specks(alpha: np.ndarray, rel: float = 0.02) -> np.ndarray:
+    """Drop small detached fragments (<rel of the largest piece)."""
+    lab, n = ndi.label(alpha > 0.05)
+    if n <= 1:
+        return alpha
+    sizes = np.bincount(lab.ravel())
+    sizes[0] = 0
+    keep = sizes >= rel * sizes.max()
+    keep[0] = False
+    return alpha * keep[lab]
+
+
+def keep_main_subject(alpha: np.ndarray, rgb: np.ndarray, min_rel_area: float = 0.10, log: list[str] | None = None):
+    """Keep the main subject(s); drop signs, text, shelves and other leftovers. Group photos keep everyone."""
+    s, size = small_side(alpha.shape)
+    a = resize_f32(alpha, size)
+    img = resize_f32(rgb, size)
+    core = a > 0.5
+    if not core.any():
+        return alpha
+    r = max(2, round(0.015 * min(a.shape)))
+    opened = ndi.binary_opening(core, structure=np.ones((2 * r + 1, 2 * r + 1)))
+    if not opened.any():
+        opened = core
+    lab, n = ndi.label(opened)
+    sizes = np.bincount(lab.ravel())
+    sizes[0] = 0
+    keep_ids = np.where(sizes >= min_rel_area * sizes.max())[0]
+    keep_core = np.isin(lab, keep_ids[keep_ids > 0])
+    # rebuild attached detail (hair, sheer cloth) with a small, strict geodesic dilation
+    n_it = max(2, round(0.012 * min(a.shape)))
+    reddish = ((img[..., 0] - img[..., 1]) > 0.22) & ((img[..., 0] - img[..., 2]) > 0.10)
+    allowed = (a > 0.03) & (~reddish | keep_core)
+    keep = ndi.binary_dilation(keep_core, iterations=n_it, mask=allowed) | keep_core
+    full = resize_f32(ndi.gaussian_filter(keep.astype(np.float32), 1.0), (alpha.shape[1], alpha.shape[0]))
+    full = ndi.gaussian_filter(full, 2.0)
+    dropped = 1.0 - float(keep.sum()) / max(float(core.sum()), 1.0)
+    if log is not None:
+        log.append(f"keep_main_subject: kept {int((keep_ids > 0).sum())} piece(s), dropped ~{max(dropped, 0):.1%} of subject area")
+    return alpha * full
+
+
+def restore_thick_regions(alpha: np.ndarray, union_mask: np.ndarray, log: list[str]) -> np.ndarray:
+    """Cleanup steps must never delete thick parts (white hat, white dress). Restore them from the mask."""
+    s, size = small_side(alpha.shape)
+    a = resize_f32(alpha, size)
+    m = resize_f32(union_mask, size)
+    r = max(3, round(0.015 * min(m.shape)))
+    thick = ndi.binary_opening(m > 0.8, structure=np.ones((2 * r + 1, 2 * r + 1)))
+    removed = thick & (a < 0.3)
+    lab, n = ndi.label(removed)
+    if n == 0:
+        return alpha
+    subject_area = float((m > 0.5).sum())
+    touching = ndi.binary_dilation(a > 0.8, iterations=3)
+    restore = np.zeros_like(removed)
+    count = 0
+    for i in range(1, n + 1):
+        comp = lab == i
+        if comp.sum() >= 0.01 * subject_area and (comp & touching).any():
+            restore |= comp
+            count += 1
+    if not count:
+        return alpha
+    soft = ndi.gaussian_filter(restore.astype(np.float32), 1.5)
+    soft = resize_f32(soft, (alpha.shape[1], alpha.shape[0]))
+    log.append(f"restore_thick_regions: restored {count} region(s)")
+    return np.maximum(alpha, soft * union_mask)
+
+
+def finalize_edges(alpha: np.ndarray, feather: float, smooth: float, shift_edge: int) -> np.ndarray:
+    """UI sliders (Feather / Smooth / Shift Edge)."""
+    out = alpha
+    if shift_edge:
+        it = min(abs(int(shift_edge)), 15)
+        solid = out > 0.5
+        if shift_edge > 0:
+            grown = ndi.binary_dilation(solid, iterations=it)
+            out = np.where(grown & (out < 1.0), np.maximum(out, 0.85), out)
+        else:
+            out = np.where(~ndi.binary_erosion(solid, iterations=it), 0.0, out)
+    if smooth > 0:
+        out = ndi.gaussian_filter(out, min(float(smooth), 10.0) * 0.6)
+    if feather > 0:
+        out = ndi.gaussian_filter(out, min(float(feather), 20.0) * 0.5)
+    return np.clip(out, 0, 1).astype(np.float32)

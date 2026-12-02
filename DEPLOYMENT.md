@@ -33,7 +33,8 @@ This guide covers deploying the three parts of **Zenvyra**:
    - `ALLOWED_ORIGINS=https://your-vercel-domain.vercel.app`
    - `MAX_UPLOAD_MB=20`
    - `FILE_RETENTION_HOURS=24`
-   - `DEFAULT_BG_MODEL=birefnet-general`
+   - `DEFAULT_BG_MODEL=pro`
+   - `WEB_CONCURRENCY=1`
    - `SUPABASE_URL=...`
    - `SUPABASE_SERVICE_ROLE_KEY=...`
 7. Deploy and note your Render URL (e.g., `https://zenvyra-api.onrender.com`).

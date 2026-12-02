@@ -72,40 +72,35 @@ async function prepareUploadImage(file: File, maxSide = 6000): Promise<File> {
   }
 }
 
-type BgModel =
-  | "isnet-general-use"
-  | "u2net_human_seg"
-  | "u2net"
-  | "u2netp"
-  | "birefnet-general";
+type BgTier = "quick" | "balanced" | "portrait" | "pro" | "ultra";
 
-const MODEL_OPTIONS: ReadonlyArray<{
-  id: BgModel;
+const TIER_OPTIONS: ReadonlyArray<{
+  id: BgTier;
   title: string;
   desc: string;
 }> = [
   {
-    id: "u2netp",
+    id: "quick",
     title: "Quick Draft (Fastest)",
     desc: "Instant (~1s) for simple objects or plain backgrounds",
   },
   {
-    id: "u2net",
+    id: "balanced",
     title: "Balanced Studio",
     desc: "Clean cutouts for photos, pets & objects (~2–4s)",
   },
   {
-    id: "u2net_human_seg",
+    id: "portrait",
     title: "Portrait & People",
     desc: "Best for faces, people & studio portraits (~2–4s)",
   },
   {
-    id: "isnet-general-use",
+    id: "pro",
     title: "Pro Quality (Recommended)",
     desc: "Best all-around: sharp hair, jewelry & product edges (~3–5s)",
   },
   {
-    id: "birefnet-general",
+    id: "ultra",
     title: "Ultra HD (8 GB+ RAM)",
     desc: "Max hair detail on 8 GB+ PCs (auto-switches to Pro if low RAM)",
   },
@@ -249,7 +244,7 @@ export function BackgroundRemoverStudio() {
   const [resultUrl, setResultUrl] = useState<string | null>(null);
   const [dimensions, setDimensions] = useState<{ w: number; h: number } | null>(null);
 
-  const [model, setModel] = useState<BgModel>("isnet-general-use");
+  const [tier, setTier] = useState<BgTier>("pro");
   const [exportFormat, setExportFormat] = useState<ExportFormat>("png");
 
   const [backdropMode, setBackdropMode] = useState<BackdropMode>("transparent");
@@ -319,7 +314,7 @@ export function BackgroundRemoverStudio() {
         const uploadFile = await prepareUploadImage(targetFile);
         const formData = new FormData();
         formData.append("file", uploadFile);
-        formData.append("model", model);
+        formData.append("tier", tier);
         formData.append("export_format", "png");
         formData.append("bg_color", bgColor);
         formData.append("feather", String(feather));
@@ -343,7 +338,21 @@ export function BackgroundRemoverStudio() {
         }
 
         const serverWarning = response.headers.get("X-Quality-Warning");
-        if (serverWarning) setQualityWarning(serverWarning);
+        const tierUsed = response.headers.get("X-Tier-Used");
+        if (tierUsed && tierUsed !== tier) {
+          setQualityWarning(
+            serverWarning ||
+              `Requested ${tier} mode was unavailable; used ${tierUsed} instead.`
+          );
+        } else if (serverWarning) {
+          setQualityWarning(serverWarning);
+        } else if (dimensions && Math.min(dimensions.w, dimensions.h) < 400) {
+          setQualityWarning(
+            `Low resolution input (${dimensions.w}×${dimensions.h}px). For sharpest cutouts, use an image at least 600px on its shortest side.`
+          );
+        } else {
+          setQualityWarning(null);
+        }
 
         const msHeader = response.headers.get("X-Processing-Ms");
         if (msHeader) setProcessingMs(Number(msHeader));
@@ -366,7 +375,7 @@ export function BackgroundRemoverStudio() {
         setIsProcessing(false);
       }
     },
-    [credits, model, bgColor, feather, smooth, shiftEdge, consumeCredit]
+    [credits, tier, bgColor, feather, smooth, shiftEdge, dimensions, consumeCredit]
   );
 
   const handleSelectedFile = useCallback(
@@ -467,7 +476,7 @@ export function BackgroundRemoverStudio() {
       const uploadFile = await prepareUploadImage(item.file);
       const formData = new FormData();
       formData.append("file", uploadFile);
-      formData.append("model", model);
+      formData.append("tier", tier);
       formData.append("export_format", "png");
       formData.append("bg_color", bgColor);
       formData.append("feather", String(feather));
@@ -481,6 +490,17 @@ export function BackgroundRemoverStudio() {
       if (!response.ok) {
         const body = await response.json().catch(() => null);
         throw new Error(body?.detail || "Could not process this image.");
+      }
+
+      const serverWarning = response.headers.get("X-Quality-Warning");
+      const tierUsed = response.headers.get("X-Tier-Used");
+      if (tierUsed && tierUsed !== tier) {
+        setQualityWarning(
+          serverWarning ||
+            `Requested ${tier} mode was unavailable; used ${tierUsed} instead.`
+        );
+      } else if (serverWarning) {
+        setQualityWarning(serverWarning);
       }
 
       const resultUrl = URL.createObjectURL(await response.blob());
@@ -785,7 +805,9 @@ export function BackgroundRemoverStudio() {
           <div>
             <p className="font-semibold">
               {qualityWarning.toLowerCase().includes("ram") ||
-              qualityWarning.toLowerCase().includes("mode")
+              qualityWarning.toLowerCase().includes("mode") ||
+              qualityWarning.toLowerCase().includes("unavailable") ||
+              qualityWarning.toLowerCase().includes("used ")
                 ? "Processing Info"
                 : "Low-Quality Input Warning"}
             </p>
@@ -943,7 +965,7 @@ export function BackgroundRemoverStudio() {
                       Removing background at full resolution... ({elapsedSec}s)
                     </p>
                     <p className="text-xs text-zinc-300 mt-1">
-                      Mode: {MODEL_OPTIONS.find((m) => m.id === model)?.title ?? model}
+                      Mode: {TIER_OPTIONS.find((m) => m.id === tier)?.title ?? tier}
                     </p>
                   </div>
                 )}
@@ -1089,13 +1111,13 @@ export function BackgroundRemoverStudio() {
                   Cutout Quality Mode
                 </label>
                 <div className="grid grid-cols-1 gap-2">
-                  {MODEL_OPTIONS.map((m) => (
+                  {TIER_OPTIONS.map((m) => (
                     <button
                       key={m.id}
                       type="button"
-                      onClick={() => setModel(m.id)}
+                      onClick={() => setTier(m.id)}
                       className={`text-left rounded-xl border p-3 transition-all ${
-                        model === m.id
+                        tier === m.id
                           ? "border-violet-500 bg-violet-50/70 dark:bg-violet-950/30"
                           : "border-zinc-200 dark:border-zinc-800 hover:border-zinc-300 dark:hover:border-zinc-700"
                       }`}

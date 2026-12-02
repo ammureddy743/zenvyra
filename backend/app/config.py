@@ -14,7 +14,7 @@ class Settings(BaseSettings):
     max_upload_mb: int = 50
     temp_dir: Path = Path("./tmp_uploads")
     file_retention_hours: int = 24
-    default_bg_model: str = "isnet-general-use"
+    default_bg_model: str = "pro"
     supabase_url: str = ""
     supabase_service_role_key: str = ""
     admin_access_key: str = "zenvyra-dev-2026"
