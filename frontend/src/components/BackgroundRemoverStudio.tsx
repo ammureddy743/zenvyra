@@ -255,6 +255,7 @@ export function BackgroundRemoverStudio() {
   const bgFileInputRef = useRef<HTMLInputElement>(null);
   const batchItemsRef = useRef<BatchItem[]>([]);
   const suggestSeqRef = useRef(0);
+  const maskCacheRef = useRef<{ key: string; url: string } | null>(null);
 
   const [file, setFile] = useState<File | null>(null);
   const [originalUrl, setOriginalUrl] = useState<string | null>(null);
@@ -289,6 +290,7 @@ export function BackgroundRemoverStudio() {
   const [batchItems, setBatchItems] = useState<BatchItem[]>([]);
   const [isBatchProcessing, setIsBatchProcessing] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
+  const [isDownloadingMask, setIsDownloadingMask] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [processingMs, setProcessingMs] = useState<number | null>(null);
   const [qualityWarning, setQualityWarning] = useState<string | null>(null);
@@ -419,6 +421,10 @@ export function BackgroundRemoverStudio() {
       setSuggestedNote(null);
       setResultUrl(null);
       setProcessingMs(null);
+      if (maskCacheRef.current) {
+        URL.revokeObjectURL(maskCacheRef.current.url);
+        maskCacheRef.current = null;
+      }
       setStudioView("compare");
 
       if (!isImageFile(selected)) {
@@ -820,6 +826,58 @@ export function BackgroundRemoverStudio() {
     fg.src = resultUrl;
   };
 
+  const handleDownloadMask = async () => {
+    if (!file) return;
+    const baseName = file.name.replace(/\.[^/.]+$/, "");
+    const cacheKey = `${file.name}-${file.size}-${file.lastModified}-${tier}-${feather}-${smooth}-${shiftEdge}`;
+    if (maskCacheRef.current?.key === cacheKey) {
+      const a = document.createElement("a");
+      a.href = maskCacheRef.current.url;
+      a.download = `${baseName}-zenvyra-mask.png`;
+      a.click();
+      return;
+    }
+
+    setIsDownloadingMask(true);
+    setErrorMsg(null);
+    try {
+      const uploadFile = await prepareUploadImage(file);
+      const formData = new FormData();
+      formData.append("file", uploadFile);
+      formData.append("tier", tier);
+      formData.append("export_format", "mask");
+      formData.append("feather", String(feather));
+      formData.append("smooth", String(smooth));
+      formData.append("shift_edge", String(shiftEdge));
+
+      const response = await fetchWithBackendWakeup("/api/v1/remove-background", {
+        method: "POST",
+        body: formData,
+      });
+      if (!response.ok) {
+        const errJson = await response.json().catch(() => null);
+        throw new Error(errJson?.detail || "Could not generate alpha mask.");
+      }
+
+      const blob = await response.blob();
+      const maskUrl = URL.createObjectURL(blob);
+      if (maskCacheRef.current) {
+        URL.revokeObjectURL(maskCacheRef.current.url);
+      }
+      maskCacheRef.current = { key: cacheKey, url: maskUrl };
+      const a = document.createElement("a");
+      a.href = maskUrl;
+      a.download = `${baseName}-zenvyra-mask.png`;
+      a.click();
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : "Could not export mask PNG."
+      );
+    } finally {
+      setIsDownloadingMask(false);
+    }
+  };
+
   const resetAll = () => {
     setFile(null);
     setOriginalUrl(null);
@@ -830,6 +888,10 @@ export function BackgroundRemoverStudio() {
     setProcessingMs(null);
     setTierUsed(null);
     setSuggestedNote(null);
+    if (maskCacheRef.current) {
+      URL.revokeObjectURL(maskCacheRef.current.url);
+      maskCacheRef.current = null;
+    }
     setFeather(0);
     setSmooth(0);
     setShiftEdge(0);
@@ -1502,16 +1564,37 @@ export function BackgroundRemoverStudio() {
                     </p>
                   )}
 
-                  <button
-                    type="button"
-                    onClick={handleDownload}
-                    className="w-full flex items-center justify-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition-colors"
-                  >
-                    <Download className="h-4 w-4" />
-                    {exportFormat === "png" && backdropMode === "transparent"
-                      ? "Download Transparent PNG"
-                      : `Download ${exportFormat.toUpperCase()}`}
-                  </button>
+                  <div className="flex flex-col gap-2">
+                    <button
+                      type="button"
+                      onClick={handleDownload}
+                      className="w-full flex items-center justify-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition-colors"
+                    >
+                      <Download className="h-4 w-4" />
+                      {exportFormat === "png" && backdropMode === "transparent"
+                        ? "Download Transparent PNG"
+                        : `Download ${exportFormat.toUpperCase()}`}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleDownloadMask}
+                      disabled={isDownloadingMask}
+                      className="w-full flex items-center justify-center gap-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800/60 hover:bg-zinc-100 dark:hover:bg-zinc-800 px-4 py-2 text-xs font-semibold text-zinc-700 dark:text-zinc-200 transition-colors disabled:opacity-50"
+                    >
+                      {isDownloadingMask ? (
+                        <>
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          Exporting mask...
+                        </>
+                      ) : (
+                        <>
+                          <Download className="h-3.5 w-3.5" />
+                          Download mask (PNG)
+                        </>
+                      )}
+                    </button>
+                  </div>
 
                   <SendToToolBar
                     imageUrl={resultUrl}

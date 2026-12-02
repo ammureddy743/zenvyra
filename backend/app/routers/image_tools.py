@@ -59,7 +59,7 @@ async def remove_background(
     file: UploadFile = File(...),
     tier: str | None = Form(None),
     model: str | None = Form(None),
-    export_format: Literal["png", "jpeg"] = Form("png"),
+    export_format: Literal["png", "jpeg", "mask"] = Form("png"),
     bg_color: str = Form("#ffffff"),
     feather: float = Form(0.0),
     smooth: float = Form(0.0),

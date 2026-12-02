@@ -223,3 +223,29 @@ def test_suggest_bg_stage_portrait_and_validation(monkeypatch: pytest.MonkeyPatc
     r_bal = client.post("/api/bg/suggest", files={"file": ("box.png", buf2.getvalue(), "image/png")})
     assert r_bal.status_code == 200
     assert r_bal.json()["suggested_tier"] == "balanced"
+
+
+def test_mask_export_returns_grayscale_png_full_size(monkeypatch: pytest.MonkeyPatch) -> None:
+    raw_bytes, subject = _make_synthetic_png(240, 180)
+    _install_fake_segment(monkeypatch, subject)
+    monkeypatch.setattr(bg_engines, "available_ram_gb", lambda: 8.0)
+
+    res = process_background_removal(raw_bytes, tier="pro", export_format="mask")
+    assert res.content_type == "image/png"
+    mask_img = Image.open(io.BytesIO(res.image_bytes))
+    assert mask_img.format == "PNG"
+    assert mask_img.mode == "L"
+    assert mask_img.size == (240, 180)
+
+    client = TestClient(app)
+    resp = client.post(
+        "/api/v1/remove-background",
+        files={"file": ("photo.png", raw_bytes, "image/png")},
+        data={"tier": "pro", "export_format": "mask"},
+    )
+    assert resp.status_code == 200
+    assert resp.headers["content-type"] == "image/png"
+    api_mask = Image.open(io.BytesIO(resp.content))
+    assert api_mask.format == "PNG"
+    assert api_mask.mode == "L"
+    assert api_mask.size == (240, 180)

@@ -29,7 +29,7 @@ from .common import (
 from .engines import ENGINES, EngineUnavailable
 
 Tier = Literal["quick", "balanced", "portrait", "pro", "ultra"]
-ExportFormat = Literal["png", "jpeg"]
+ExportFormat = Literal["png", "jpeg", "mask"]
 
 STRIP_ROWS = 1024
 TIER_WORK_SIDE: dict[str, int] = {
@@ -188,12 +188,18 @@ def process_background_removal(
                 img_u8, alpha_full, radius=gf_radius, eps=1.5e-4, strip_rows=STRIP_ROWS
             )
             alpha = finalize_edges(alpha_refined, feather, smooth, shift_edge)
-            out_u8 = _composite_strips_u8(img_u8, alpha, out.rgb, export_format, bg_color)
+            if export_format == "mask":
+                out_u8 = np.clip(np.rint(alpha * 255.0), 0, 255).astype(np.uint8)
+            else:
+                out_u8 = _composite_strips_u8(img_u8, alpha, out.rgb, export_format, bg_color)
         finally:
             free_memory()
 
     buf = BytesIO()
-    if export_format == "jpeg":
+    if export_format == "mask":
+        Image.fromarray(out_u8, "L").save(buf, "PNG", compress_level=1)
+        ctype = "image/png"
+    elif export_format == "jpeg":
         Image.fromarray(out_u8, "RGB").save(buf, "JPEG", quality=96, subsampling=0, optimize=True)
         ctype = "image/jpeg"
     else:
