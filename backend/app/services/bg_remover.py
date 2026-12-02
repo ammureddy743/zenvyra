@@ -6,8 +6,9 @@ import logging
 import os
 from pathlib import Path
 import sys
+import threading
 import time
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
@@ -40,6 +41,16 @@ SUPPORTED_MODELS: dict[str, str] = {
 }
 
 _SESSION_CACHE: dict[str, "BaseSession"] = {}
+_BG_REQUEST_SEMAPHORE = threading.Semaphore(1)
+_BG_REQUEST_STATE = threading.local()
+
+
+def _request_state() -> dict[str, Any] | None:
+    return getattr(_BG_REQUEST_STATE, "value", None)
+
+
+def _env_flag(name: str, default: str = "0") -> bool:
+    return os.getenv(name, default).strip().lower() in {"1", "true", "yes", "on"}
 
 
 @dataclass
@@ -273,7 +284,7 @@ def _remove_post_matting_specks(
             touches_sure_fg = idx in sure_fg_ids
             # Keep only components touching the main sure-foreground subject (or solid zari jewelry)
             if not touches_sure_fg and (
-                mean_alpha < 0.40
+                (mean_alpha < 0.60 and idx not in zari_ids)
                 or sizes[idx] <= max_speck
                 or (sizes[idx] < max_smudge and idx not in zari_ids)
             ):
@@ -283,8 +294,166 @@ def _remove_post_matting_specks(
             drop_mask = np.isin(labeled_fg, drop_ids)
             cleaned[drop_mask] = 0.0
             logger.info("Removed %d disconnected smudge/speck components", len(drop_ids))
+            state = _request_state()
+            if state is not None:
+                state["dropped_components"] = int(state.get("dropped_components", 0)) + len(drop_ids)
 
     return cleaned
+
+
+def _keep_main_subject_only(
+    alpha_f32: np.ndarray,
+    flower_protected_full: np.ndarray | None = None,
+    min_rel_area: float = 0.10,
+) -> np.ndarray:
+    """Keep significant opened foreground components and nearby soft subject detail."""
+    from scipy.ndimage import (  # pyrefly: ignore[untyped-import]
+        binary_dilation,
+        binary_opening,
+        gaussian_filter,
+        label,
+    )
+
+    alpha_work = alpha_f32.astype(np.float32, copy=False)
+    if alpha_work.max(initial=0.0) < 0.1:
+        return alpha_work
+
+    height, width = alpha_work.shape
+    scale = min(1.0, 800.0 / max(alpha_work.shape))
+    new_w = max(1, round(width * scale))
+    new_h = max(1, round(height * scale))
+    alpha_s = _resize_f32(alpha_work, (new_w, new_h)).astype(np.float32, copy=False)
+
+    core = alpha_s > 0.5
+    radius = max(2, round(0.012 * min(alpha_s.shape)))
+    yy, xx = np.ogrid[-radius : radius + 1, -radius : radius + 1]
+    structure = (xx * xx + yy * yy) <= radius * radius
+    opened = binary_opening(core, structure=structure)
+    labels, component_count = label(opened)
+    areas = np.bincount(labels.ravel())
+    if areas.size:
+        areas[0] = 0
+    largest = int(areas.max(initial=0))
+    if largest == 0:
+        print(
+            f"Main-subject cleanup: components={component_count}, dropped=0, "
+            "area_dropped=0.0% of image; alpha unchanged"
+        )
+        return alpha_work
+
+    keep_ids = np.flatnonzero((areas >= min_rel_area * largest) & (np.arange(len(areas)) > 0))
+    if keep_ids.size == 0:
+        print(
+            f"Main-subject cleanup: components={component_count}, dropped={component_count}, "
+            "area_dropped=0.0% of image; alpha unchanged"
+        )
+        return alpha_work
+
+    keep_core = np.isin(labels, keep_ids)
+    allowed = alpha_s > 0.03
+    iterations = max(3, round(0.03 * min(alpha_s.shape)))
+    keep = binary_dilation(keep_core, iterations=iterations, mask=allowed)
+
+    if flower_protected_full is not None and np.any(flower_protected_full):
+        flowers_s = _resize_f32(
+            flower_protected_full.astype(np.float32, copy=False), (new_w, new_h)
+        ) > 0.5
+        near_keep = binary_dilation(keep, iterations=iterations)
+        keep |= flowers_s & near_keep
+
+    keep_small_f32 = keep.astype(np.float32)
+    keep_mask_full = _resize_f32(keep_small_f32, (width, height))
+    keep_inside_full = keep_mask_full > 0.5
+    keep_mask_full = gaussian_filter(keep_mask_full, sigma=2.0).astype(np.float32)
+    keep_mask_full[keep_inside_full] = 1.0
+    result = (alpha_work * keep_mask_full).astype(np.float32)
+
+    kept_area = int(np.count_nonzero(keep_core))
+    dropped_area = max(0, int(areas.sum()) - kept_area)
+    dropped_pct = 100.0 * dropped_area / max(1, labels.size)
+    dropped_count = max(0, component_count - keep_ids.size)
+    state = _request_state()
+    if state is not None:
+        state["dropped_components"] = int(state.get("dropped_components", 0)) + dropped_count
+    print(
+        f"Main-subject cleanup: components={component_count}, dropped={dropped_count}, "
+        f"area_dropped={dropped_pct:.1f}% of image"
+    )
+    return result
+
+
+def _thick_union_mask(raw_mask_f32: np.ndarray) -> np.ndarray:
+    """Return a conservative, full-resolution mask of thick model-selected regions."""
+    from scipy.ndimage import binary_opening  # pyrefly: ignore[untyped-import]
+
+    h, w = raw_mask_f32.shape
+    scale = min(1.0, 800.0 / max(raw_mask_f32.shape))
+    sw, sh = max(1, round(w * scale)), max(1, round(h * scale))
+    mask_s = _resize_f32(raw_mask_f32.astype(np.float32, copy=False), (sw, sh))
+    radius = max(3, round(0.015 * min(mask_s.shape)))
+    yy, xx = np.ogrid[-radius : radius + 1, -radius : radius + 1]
+    disk = (xx * xx + yy * yy) <= radius * radius
+    thick_s = binary_opening(mask_s > 0.8, structure=disk)
+    if (sh, sw) == (h, w):
+        return thick_s
+    return _resize_f32(thick_s.astype(np.float32), (w, h)) > 0.5
+
+
+def _restore_thick_white_details(
+    alpha_f32: np.ndarray,
+    raw_mask_union_f32: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, int, float]:
+    """Restore substantial opened model regions removed by edge cleanup."""
+    from scipy.ndimage import (  # pyrefly: ignore[untyped-import]
+        binary_dilation,
+        gaussian_filter,
+        label,
+    )
+
+    alpha = alpha_f32.astype(np.float32, copy=False)
+    h, w = alpha.shape
+    scale = min(1.0, 800.0 / max(alpha.shape))
+    sw, sh = max(1, round(w * scale)), max(1, round(h * scale))
+    alpha_s = _resize_f32(alpha, (sw, sh))
+    raw_s = _resize_f32(raw_mask_union_f32.astype(np.float32, copy=False), (sw, sh))
+    thick = _thick_union_mask(raw_s)
+    subject_area = int(np.count_nonzero(raw_s > 0.5))
+    removed = thick & (alpha_s < 0.3)
+    labels, count = label(removed)
+    areas = np.bincount(labels.ravel())
+    if areas.size:
+        areas[0] = 0
+    touches_subject = binary_dilation(alpha_s > 0.8, iterations=3)
+    restore_s = np.zeros((sh, sw), dtype=bool)
+    restored_count = 0
+    restored_area = 0
+    min_area = 0.01 * subject_area
+    for component_id in range(1, count + 1):
+        if areas[component_id] < min_area:
+            continue
+        component = labels == component_id
+        if not np.any(component & touches_subject):
+            continue
+        restore_s |= component
+        restored_count += 1
+        restored_area += int(areas[component_id])
+
+    restore_mask = _resize_f32(restore_s.astype(np.float32), (w, h))
+    restore_mask = gaussian_filter(restore_mask, sigma=2.0).astype(np.float32)
+    raw_smooth = gaussian_filter(
+        raw_mask_union_f32.astype(np.float32, copy=False), sigma=2.0
+    ).astype(np.float32)
+    restored_alpha = np.maximum(alpha, raw_smooth * restore_mask).astype(np.float32)
+    area_pct = 100.0 * restored_area / max(1, labels.size)
+    print(
+        f"[bg_remover] thick-white guard: restored_components={restored_count} "
+        f"restored_area={area_pct:.2f}% of image"
+    )
+    state = _request_state()
+    if state is not None:
+        state["restored_components"] = int(state.get("restored_components", 0)) + restored_count
+        state["restored_area_pct"] = float(state.get("restored_area_pct", 0.0)) + area_pct
+    return restored_alpha, restore_mask, restored_count, area_pct
 
 
 def _fallback_edge_cleanup(
@@ -695,6 +864,7 @@ def _apply_head_bg_defringe(
 ) -> tuple[np.ndarray, np.ndarray, int, int]:
     """Solve F=(I-(1-a)B)/max(a,0.05) inside feathered head mask and attenuate bright gray haze."""
     from scipy.ndimage import (  # pyrefly: ignore[untyped-import]
+        binary_dilation,
         binary_erosion,
         distance_transform_edt,
         gaussian_filter,
@@ -761,14 +931,21 @@ def _apply_head_bg_defringe(
 
     dist_bg = np.linalg.norm(orig_crop - b_map, axis=2)
     wallness = 1.0 - _smoothstep(0.05, 0.18, dist_bg)
+    lum_i = 0.299 * orig_crop[:, :, 0] + 0.587 * orig_crop[:, :, 1] + 0.114 * orig_crop[:, :, 2]
+    chroma_i = orig_crop.max(axis=2) - orig_crop.min(axis=2)
+    thick_union = _thick_union_mask(first_pass_crop)
+    face_boundary = face_mask ^ binary_erosion(face_mask, iterations=1)
+    near_face_boundary = binary_dilation(face_boundary, iterations=12)
+    protect_thick_white = (
+        thick_union & (lum_i > 0.6) & (chroma_i < 0.18) & (~near_face_boundary)
+    )
     eligible = (~face_mask) & (~flower_protected) & (orig_crop.max(axis=2) > 0.45)
+    eligible &= ~protect_thick_white
     wall_kill = wallness * head_mask * eligible
     alpha_out = (alpha_out * (1.0 - 0.95 * wall_kill)).astype(np.float32)
     print(f"[bg_remover] Head wall_kill>0.5 pixels: {int(np.sum(wall_kill > 0.5))}")
 
-    lum_i = 0.299*orig_crop[:,:,0] + 0.587*orig_crop[:,:,1] + 0.114*orig_crop[:,:,2]
     lum_b = 0.299*b_map[:,:,0] + 0.587*b_map[:,:,1] + 0.114*b_map[:,:,2]
-    chroma_i = orig_crop.max(axis=2) - orig_crop.min(axis=2)
     warm = orig_crop[:,:,0] - orig_crop[:,:,2]
     interior = binary_erosion(alpha_crop >= 0.97, iterations=4) & (lum_i < 0.50)
     hair_core = interior & (~face_mask) & (lum_i < 0.30) & (chroma_i < 0.20)
@@ -779,7 +956,7 @@ def _apply_head_bg_defringe(
             hair_rgb = orig_crop[hc_idx[0], hc_idx[1]]
             hair_lum = np.clip(0.299*hair_rgb[:,:,0] + 0.587*hair_rgb[:,:,1] + 0.114*hair_rgb[:,:,2], 0.02, 0.30)
             a_diff = np.clip((lum_b - lum_i) / np.maximum(lum_b - hair_lum, 0.25), 0.0, 1.0)
-            eligible_d = (~face_mask) & (~flower_protected) & (~interior) & (lum_b > 0.55) & (warm < 0.02) & (chroma_i < 0.18)
+            eligible_d = (~face_mask) & (~flower_protected) & (~interior) & (lum_b > 0.55) & (warm < 0.02) & (chroma_i < 0.18) & (~protect_thick_white)
             w_d = head_mask * eligible_d.astype(np.float32)
             a_new = np.minimum(alpha_out, a_diff)
             alpha_out = ((1.0 - w_d) * alpha_out + w_d * a_new).astype(np.float32)
@@ -1032,6 +1209,7 @@ def _render_low_ram_full_res(
     feather: float,
     smooth: float,
     shift_edge: int,
+    keep_main_only: bool = True,
     debug_dir: Path | None = None,
 ) -> bytes:
     """Process full output resolution in low-RAM containers without allocating full float32 RGB frames."""
@@ -1080,25 +1258,52 @@ def _render_low_ram_full_res(
         head_fg_crop = _blend_fg_with_original(
             head_fg_crop, head_orig_f32, boosted_head_alpha, inplace=True
         )
-        head_fg_crop, final_head_alpha, _, _ = _apply_head_bg_defringe(
-            head_fg_crop,
-            boosted_head_alpha,
-            head_orig_f32,
-            head_first_pass,
-            face_box_crop,
-            debug_dir=debug_dir,
-        )
+        if _env_flag("BG_DISABLE_HEAD_DEFRINGE"):
+            final_head_alpha = boosted_head_alpha
+        else:
+            try:
+                head_fg_crop, final_head_alpha, _, _ = _apply_head_bg_defringe(
+                    head_fg_crop,
+                    boosted_head_alpha,
+                    head_orig_f32,
+                    head_first_pass,
+                    face_box_crop,
+                    debug_dir=debug_dir,
+                )
+            except Exception:
+                logger.exception("Low-RAM head defringe failed; keeping pre-defringe matte")
+                final_head_alpha = boosted_head_alpha
         full_alpha_f32[hy0:hy1, hx0:hx1] = (
             (1.0 - head_blend_w) * head_alpha_sub + head_blend_w * final_head_alpha
         )
         del head_orig_f32, head_first_pass
 
+    try:
+        full_alpha_f32, restore_mask_full, _, _ = _restore_thick_white_details(
+            full_alpha_f32, raw_mask_f32
+        )
+    except Exception:
+        logger.exception("Low-RAM thick-white guard failed; keeping existing matte")
+        restore_mask_full = np.zeros_like(full_alpha_f32, dtype=np.float32)
     flower_protected_full = _build_flower_protected_full(
         working_rgb_f32, raw_mask_f32, full_w, full_h
     )
-    full_alpha_f32 = _remove_post_matting_specks(
-        full_alpha_f32, orig_rgb_u8, head_box=head_box, flower_protected_full=flower_protected_full
-    )
+    try:
+        full_alpha_f32 = _remove_post_matting_specks(
+            full_alpha_f32,
+            orig_rgb_u8,
+            head_box=head_box,
+            flower_protected_full=flower_protected_full,
+        )
+    except Exception:
+        logger.exception("Low-RAM speck cleanup failed; keeping existing matte")
+    if keep_main_only:
+        try:
+            full_alpha_f32 = _keep_main_subject_only(
+                full_alpha_f32, flower_protected_full=flower_protected_full
+            )
+        except Exception:
+            logger.exception("Low-RAM main-subject cleanup failed; keeping existing matte")
     del flower_protected_full
     full_alpha_f32 = _refine_alpha_f32(
         full_alpha_f32, feather=feather, smooth=smooth, shift_edge=shift_edge
@@ -1131,6 +1336,13 @@ def _render_low_ram_full_res(
                 hfg = head_fg_crop[iy0 - hy0 : iy1 - hy0]
                 es = edge_strip[iy0 - y0 : iy1 - y0, hx0:hx1]
                 edge_strip[iy0 - y0 : iy1 - y0, hx0:hx1] = (1.0 - bw) * es + bw * hfg
+
+        restore_strip = restore_mask_full[y0:y1, :, None]
+        if np.any(restore_strip > 0.001):
+            edge_strip[:] = (
+                (1.0 - restore_strip) * edge_strip
+                + restore_strip * orig_strip
+            )
 
         blended_strip = _blend_fg_with_original(
             edge_strip, orig_strip, a_strip, inplace=True
@@ -1192,7 +1404,7 @@ def _run_rembg_cutout(working_img: Image.Image, model_name: AllowedModel) -> Ima
     return Image.open(BytesIO(raw_cutout)).convert("RGBA")
 
 
-def process_background_removal(
+def _process_background_removal_once(
     raw_bytes: bytes,
     model_name: AllowedModel = "isnet-general-use",
     export_format: ExportFormat = "png",
@@ -1201,10 +1413,17 @@ def process_background_removal(
     smooth: float = 0.0,
     shift_edge: int = 0,
     debug_dir: Path | str | None = None,
+    keep_main_only: bool = True,
 ) -> BgRemovalResult:
     """Remove background at full resolution without modifying or compressing the original."""
     started = time.perf_counter()
     debug_path = Path(debug_dir) if debug_dir is not None else None
+    keep_main_only = keep_main_only and os.getenv("BG_KEEP_MAIN_ONLY", "1").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
 
     # Load original image without re-compressing or downscaling output; respect EXIF orientation
     original = Image.open(BytesIO(raw_bytes))
@@ -1282,9 +1501,55 @@ def process_background_removal(
     )
 
     # Keep alpha and RGB in float32 [0, 1] end-to-end; never convert to uint8 until final save
-    raw_mask_f32 = (
-        np.array(cutout.split()[3], dtype=np.float32) / 255.0
+    raw_mask_a = np.array(cutout.split()[3], dtype=np.float32) / 255.0
+    raw_mask_f32 = raw_mask_a.astype(np.float32, copy=False)
+    models_used = [str(actual_model)]
+    area_a = float(np.mean(raw_mask_a > 0.5)) * 100.0
+    area_b: float | None = None
+    union_area = area_a
+    use_human_union = (
+        not low_ram_container
+        and model_name
+        in ("isnet-general-use", "birefnet-general", "birefnet-portrait")
     )
+    if use_human_union:
+        del cutout
+        cutout = None
+        _SESSION_CACHE.clear()
+        gc.collect()
+        cutout_b: Image.Image | None = None
+        try:
+            cutout_b = _run_rembg_cutout(working_img, "u2net_human_seg")
+            raw_mask_b = np.array(cutout_b.split()[3], dtype=np.float32) / 255.0
+            area_b = float(np.mean(raw_mask_b > 0.5)) * 100.0
+            area_a_abs = float(np.count_nonzero(raw_mask_a > 0.5))
+            area_b_abs = float(np.count_nonzero(raw_mask_b > 0.5))
+            plausible = (
+                area_b_abs <= 3.0 * area_a_abs
+                and area_b_abs >= 0.3 * area_a_abs
+            )
+            if plausible:
+                raw_mask_f32 = np.maximum(raw_mask_a, raw_mask_b).astype(np.float32)
+                union_area = float(np.mean(raw_mask_f32 > 0.5)) * 100.0
+                models_used.append("u2net_human_seg")
+            else:
+                print(
+                    "[bg_remover] WARNING: ignored human-seg mask with implausible area "
+                    f"(A={area_a:.2f}%, B={area_b:.2f}%)"
+                )
+            del raw_mask_b
+        except Exception as exc:
+            logger.warning("Human-seg union model failed; using primary mask: %s", exc)
+        finally:
+            if cutout_b is not None:
+                del cutout_b
+            _SESSION_CACHE.clear()
+            gc.collect()
+    state = _request_state()
+    if state is not None:
+        state["models_used"] = models_used
+        state["union_areas"] = (area_a, area_b, union_area)
+    del raw_mask_a
     working_rgb_f32 = (
         np.array(working_img.convert("RGB"), dtype=np.float32) / 255.0
     )
@@ -1302,6 +1567,7 @@ def process_background_removal(
             feather=feather,
             smooth=smooth,
             shift_edge=shift_edge,
+            keep_main_only=keep_main_only,
             debug_dir=debug_path,
         )
         content_type = "image/jpeg" if export_format == "jpeg" else "image/png"
@@ -1343,36 +1609,64 @@ def process_background_removal(
         if head_box is not None
         else None
     )
+    raw_mask_union_for_guard = raw_mask_f32
     del working_rgb_f32, raw_mask_f32
-    full_alpha_f32 = _remove_post_matting_specks(
-        full_alpha_f32,
-        orig_rgb_full_f32,
-        head_box=head_box,
-        flower_protected_full=flower_protected_full,
-    )
-    del flower_protected_full
+    if (
+        not _env_flag("BG_DISABLE_HEAD_DEFRINGE")
+        and head_box is not None
+        and face_box is not None
+        and first_pass_head_crop is not None
+    ):
+        hx0, hy0, hx1, hy1 = head_box
+        fx0, fy0, fx1, fy1 = face_box
+        try:
+            defringed_fg, defringed_alpha, _, _ = _apply_head_bg_defringe(
+                full_rgb_f32[hy0:hy1, hx0:hx1],
+                full_alpha_f32[hy0:hy1, hx0:hx1],
+                orig_rgb_full_f32[hy0:hy1, hx0:hx1],
+                first_pass_head_crop,
+                (float(fx0 - hx0), float(fy0 - hy0), float(fx1 - hx0), float(fy1 - hy0)),
+                debug_dir=debug_path,
+            )
+            full_rgb_f32[hy0:hy1, hx0:hx1] = defringed_fg
+            full_alpha_f32[hy0:hy1, hx0:hx1] = defringed_alpha
+        except Exception:
+            logger.exception("Head defringe failed; keeping pre-defringe matte")
+
+    try:
+        full_alpha_f32, restore_mask_full, _, _ = _restore_thick_white_details(
+            full_alpha_f32, raw_mask_union_for_guard
+        )
+    except Exception:
+        logger.exception("Thick-white guard failed; keeping existing matte")
+        restore_mask_full = np.zeros_like(full_alpha_f32, dtype=np.float32)
+    full_rgb_f32 = (
+        (1.0 - restore_mask_full[:, :, None]) * full_rgb_f32
+        + restore_mask_full[:, :, None] * orig_rgb_full_f32
+    ).astype(np.float32)
+    try:
+        full_alpha_f32 = _remove_post_matting_specks(
+            full_alpha_f32,
+            orig_rgb_full_f32,
+            head_box=head_box,
+            flower_protected_full=flower_protected_full,
+        )
+    except Exception:
+        logger.exception("Speck cleanup failed; keeping existing matte")
+    if keep_main_only:
+        try:
+            full_alpha_f32 = _keep_main_subject_only(
+                full_alpha_f32, flower_protected_full=flower_protected_full
+            )
+        except Exception:
+            logger.exception("Main-subject cleanup failed; keeping existing matte")
+    del flower_protected_full, first_pass_head_crop
     full_alpha_f32 = _refine_alpha_f32(
         full_alpha_f32,
         feather=feather,
         smooth=smooth,
         shift_edge=shift_edge,
     )
-
-    # Run background-subtraction defringe LAST (after estimate_foreground_ml & any resize)
-    if head_box is not None and face_box is not None and first_pass_head_crop is not None:
-        hx0, hy0, hx1, hy1 = head_box
-        fx0, fy0, fx1, fy1 = face_box
-        defringed_fg, defringed_alpha, _, _ = _apply_head_bg_defringe(
-            full_rgb_f32[hy0:hy1, hx0:hx1],
-            full_alpha_f32[hy0:hy1, hx0:hx1],
-            orig_rgb_full_f32[hy0:hy1, hx0:hx1],
-            first_pass_head_crop,
-            (float(fx0 - hx0), float(fy0 - hy0), float(fx1 - hx0), float(fy1 - hy0)),
-            debug_dir=debug_path,
-        )
-        full_rgb_f32[hy0:hy1, hx0:hx1] = defringed_fg
-        full_alpha_f32[hy0:hy1, hx0:hx1] = defringed_alpha
-        del first_pass_head_crop
 
     if debug_path is not None:
         debug_path.mkdir(parents=True, exist_ok=True)
@@ -1414,3 +1708,110 @@ def process_background_removal(
         quality_warning=quality_warning,
         processing_ms=elapsed_ms,
     )
+
+
+def process_background_removal(
+    raw_bytes: bytes,
+    model_name: AllowedModel = "isnet-general-use",
+    export_format: ExportFormat = "png",
+    bg_color: str = "#ffffff",
+    feather: float = 0.0,
+    smooth: float = 0.0,
+    shift_edge: int = 0,
+    debug_dir: Path | str | None = None,
+    keep_main_only: bool = True,
+) -> BgRemovalResult:
+    """Serialize inference so mask unions cannot keep two ONNX sessions in memory."""
+    started = time.perf_counter()
+    state: dict[str, Any] = {
+        "models_used": [],
+        "union_areas": (None, None, None),
+        "restored_components": 0,
+        "restored_area_pct": 0.0,
+        "dropped_components": 0,
+    }
+    _BG_REQUEST_STATE.value = state
+    result: BgRemovalResult | None = None
+    try:
+        with _BG_REQUEST_SEMAPHORE:
+            try:
+                result = _process_background_removal_once(
+                    raw_bytes=raw_bytes,
+                    model_name=model_name,
+                    export_format=export_format,
+                    bg_color=bg_color,
+                    feather=feather,
+                    smooth=smooth,
+                    shift_edge=shift_edge,
+                    debug_dir=debug_dir,
+                    keep_main_only=keep_main_only,
+                )
+            except Exception as primary_error:
+                if model_name == "u2netp":
+                    raise
+                logger.exception(
+                    "%s-tier processing failed; retrying once with Quick Draft",
+                    model_name,
+                )
+                _SESSION_CACHE.clear()
+                gc.collect()
+                state.update(
+                    models_used=[],
+                    union_areas=(None, None, None),
+                    restored_components=0,
+                    restored_area_pct=0.0,
+                    dropped_components=0,
+                )
+                try:
+                    result = _process_background_removal_once(
+                        raw_bytes=raw_bytes,
+                        model_name="u2netp",
+                        export_format=export_format,
+                        bg_color=bg_color,
+                        feather=feather,
+                        smooth=smooth,
+                        shift_edge=shift_edge,
+                        debug_dir=debug_dir,
+                        keep_main_only=False,
+                    )
+                except Exception as fallback_error:
+                    logger.exception("Quick Draft fallback also failed")
+                    raise primary_error from fallback_error
+                result.quality_warning = (
+                    "The selected quality model could not process this photo; "
+                    "Quick Draft completed the cutout instead."
+                )
+            return result
+    finally:
+        _SESSION_CACHE.pop("u2net_human_seg", None)
+        gc.collect()
+        area_a, area_b, area_union = state.get("union_areas", (None, None, None))
+        models_value = state.get("models_used", [])
+        used_models = (
+            ",".join(str(model) for model in models_value)
+            if isinstance(models_value, list)
+            else "none"
+        )
+        used_model = result.model_used if result is not None else "failed"
+        tier_name = {
+            "u2netp": "quick",
+            "u2net": "balanced",
+            "u2net_human_seg": "portrait",
+            "isnet-general-use": "pro",
+            "birefnet-general": "ultra",
+            "birefnet-portrait": "ultra",
+        }.get(model_name, str(model_name))
+        restored_area_pct = float(state.get("restored_area_pct", 0.0))
+        dropped_components = int(state.get("dropped_components", 0))
+        print(
+            f"[bg_remover] request tier={tier_name} used_model={used_model} "
+            f"models={used_models} union_area_pct="
+            f"A:{area_a if area_a is not None else 'n/a'},"
+            f"B:{area_b if area_b is not None else 'n/a'},"
+            f"U:{area_union if area_union is not None else 'n/a'} "
+            f"restored_components={state.get('restored_components', 0)} "
+            f"restored_area_pct={restored_area_pct:.2f} "
+            f"dropped_components={dropped_components} "
+            f"processing_ms={int((time.perf_counter() - started) * 1000)}"
+        )
+        del _BG_REQUEST_STATE.value
