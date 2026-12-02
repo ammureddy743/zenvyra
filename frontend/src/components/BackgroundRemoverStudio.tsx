@@ -9,6 +9,7 @@ import {
   Download,
   ImagePlus,
   Loader2,
+  Lock,
   Palette,
   RefreshCw,
   SlidersHorizontal,
@@ -72,6 +73,26 @@ async function prepareUploadImage(file: File, maxSide = 6000): Promise<File> {
 
 type BgTier = "quick" | "balanced" | "portrait" | "pro" | "ultra";
 
+type ExportFormat = "png" | "jpg" | "webp" | "tiff";
+type StudioView = "compare" | "brush";
+type BackdropMode = "transparent" | "color";
+
+interface StageFeatures {
+  max_output_px: number;
+  formats: ExportFormat[];
+  solid_bg: boolean;
+  edge_sliders: boolean;
+  mask_export: boolean;
+  batch_max: number;
+  erase_restore: boolean;
+  hair_detail: boolean;
+  drop_shadow: boolean;
+  ecommerce_preset: boolean;
+  keep_icc: boolean;
+  presets: boolean;
+  click_to_edit: boolean;
+}
+
 interface BgStage {
   id: BgTier;
   name: string;
@@ -80,6 +101,7 @@ interface BgStage {
   best_for?: string[];
   min_ram_gb?: number;
   recommended?: boolean;
+  features: StageFeatures;
 }
 
 const FALLBACK_STAGES: ReadonlyArray<BgStage> = [
@@ -89,6 +111,21 @@ const FALLBACK_STAGES: ReadonlyArray<BgStage> = [
     use_for: "Client previews, culling 100 photos",
     speed: "fastest",
     recommended: false,
+    features: {
+      max_output_px: 1600,
+      formats: ["png"],
+      solid_bg: true,
+      edge_sliders: false,
+      mask_export: false,
+      batch_max: 50,
+      erase_restore: false,
+      hair_detail: false,
+      drop_shadow: false,
+      ecommerce_preset: false,
+      keep_icc: false,
+      presets: false,
+      click_to_edit: false,
+    },
   },
   {
     id: "balanced",
@@ -96,6 +133,21 @@ const FALLBACK_STAGES: ReadonlyArray<BgStage> = [
     use_for: "Products, pets, everyday photos",
     speed: "fast",
     recommended: false,
+    features: {
+      max_output_px: 3000,
+      formats: ["png", "jpg", "webp"],
+      solid_bg: true,
+      edge_sliders: true,
+      mask_export: true,
+      batch_max: 50,
+      erase_restore: true,
+      hair_detail: false,
+      drop_shadow: true,
+      ecommerce_preset: true,
+      keep_icc: false,
+      presets: true,
+      click_to_edit: false,
+    },
   },
   {
     id: "portrait",
@@ -103,6 +155,21 @@ const FALLBACK_STAGES: ReadonlyArray<BgStage> = [
     use_for: "Weddings, studio portraits, hair detail",
     speed: "medium",
     recommended: false,
+    features: {
+      max_output_px: 6000,
+      formats: ["png", "jpg", "webp"],
+      solid_bg: true,
+      edge_sliders: true,
+      mask_export: true,
+      batch_max: 25,
+      erase_restore: true,
+      hair_detail: true,
+      drop_shadow: false,
+      ecommerce_preset: false,
+      keep_icc: true,
+      presets: true,
+      click_to_edit: false,
+    },
   },
   {
     id: "pro",
@@ -110,18 +177,46 @@ const FALLBACK_STAGES: ReadonlyArray<BgStage> = [
     use_for: "Final delivery, jewellery, saree, white dress, tricky edges",
     speed: "thorough",
     recommended: true,
+    features: {
+      max_output_px: 6000,
+      formats: ["png", "jpg", "webp", "tiff"],
+      solid_bg: true,
+      edge_sliders: true,
+      mask_export: true,
+      batch_max: 25,
+      erase_restore: true,
+      hair_detail: true,
+      drop_shadow: true,
+      ecommerce_preset: true,
+      keep_icc: true,
+      presets: true,
+      click_to_edit: false,
+    },
   },
   {
     id: "ultra",
     name: "Max",
     use_for: "Large prints, magazine, album covers",
     speed: "slowest",
+    min_ram_gb: 6,
     recommended: false,
+    features: {
+      max_output_px: 8000,
+      formats: ["png", "jpg", "webp", "tiff"],
+      solid_bg: true,
+      edge_sliders: true,
+      mask_export: true,
+      batch_max: 10,
+      erase_restore: true,
+      hair_detail: true,
+      drop_shadow: true,
+      ecommerce_preset: true,
+      keep_icc: true,
+      presets: true,
+      click_to_edit: false,
+    },
   },
 ];
-type ExportFormat = "png" | "jpeg";
-type StudioView = "compare" | "brush";
-type BackdropMode = "transparent" | "color";
 type BatchStatus = "queued" | "processing" | "success" | "failed";
 interface BatchItem {
   id: string;
@@ -264,6 +359,38 @@ export function BackgroundRemoverStudio() {
   const [processingMs, setProcessingMs] = useState<number | null>(null);
   const [qualityWarning, setQualityWarning] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const activeStage = stages.find((s) => s.id === tier) ?? FALLBACK_STAGES[3];
+  const stageFeatures = activeStage.features;
+
+  const findUpgradeStageForFeature = useCallback(
+    (feature: keyof StageFeatures): BgStage => {
+      const idx = stages.findIndex((s) => s.id === tier);
+      const after = stages.slice(idx + 1).find((s) => Boolean(s.features?.[feature]));
+      if (after) return after;
+      return stages.find((s) => Boolean(s.features?.[feature])) ?? FALLBACK_STAGES[3];
+    },
+    [stages, tier]
+  );
+
+  const findUpgradeStageForFormat = useCallback(
+    (fmt: ExportFormat): BgStage => {
+      const idx = stages.findIndex((s) => s.id === tier);
+      const after = stages.slice(idx + 1).find((s) => s.features?.formats?.includes(fmt));
+      if (after) return after;
+      return stages.find((s) => s.features?.formats?.includes(fmt)) ?? FALLBACK_STAGES[3];
+    },
+    [stages, tier]
+  );
+
+  useEffect(() => {
+    if (!stageFeatures.erase_restore && studioView === "brush") {
+      setStudioView("compare");
+    }
+    if (!stageFeatures.formats.includes(exportFormat)) {
+      setExportFormat("png");
+    }
+  }, [stageFeatures, studioView, exportFormat]);
 
   useEffect(() => {
     fetch(`${API_BASE}/health`).catch(() => {});
@@ -484,8 +611,9 @@ export function BackgroundRemoverStudio() {
   const selectBatchFiles = (files: FileList | null) => {
     if (!files?.length) return;
     const selected = Array.from(files);
-    if (selected.length > 50) {
-      setErrorMsg("Choose up to 50 images per batch.");
+    const batchMax = stageFeatures.batch_max;
+    if (selected.length > batchMax) {
+      setErrorMsg(`Choose up to ${batchMax} images per batch in ${activeStage.name}.`);
       return;
     }
 
@@ -664,7 +792,7 @@ export function BackgroundRemoverStudio() {
     // Server-side full-resolution compositing for solid color JPEG
     if (
       backdropMode === "color" &&
-      exportFormat === "jpeg" &&
+      exportFormat === "jpg" &&
       shadowPreset === "none" &&
       outlinePx === 0
     ) {
@@ -740,7 +868,7 @@ export function BackgroundRemoverStudio() {
       const ctx = canvas.getContext("2d");
       if (!ctx) return;
 
-      if (backdropMode === "color" || (backdropMode === "transparent" && exportFormat === "jpeg")) {
+      if (backdropMode === "color" || (backdropMode === "transparent" && exportFormat === "jpg")) {
         ctx.fillStyle = bgColor;
         ctx.fillRect(0, 0, canvas.width, canvas.height);
       }
@@ -955,10 +1083,10 @@ export function BackgroundRemoverStudio() {
                 Available credits: {isUnlimited ? "Unlimited (Dev)" : credits}
               </span>
               <span className="ml-2 text-zinc-500 dark:text-zinc-400">
-                {batchItems.length}/50 images selected
+                {batchItems.length}/{stageFeatures.batch_max} images selected
               </span>
             </div>
-            <button type="button" disabled={isBatchProcessing} onClick={() => batchFileInputRef.current?.click()} className="inline-flex min-h-10 items-center gap-2 rounded-xl bg-violet-600 px-4 text-sm font-semibold text-white transition hover:bg-violet-500 disabled:opacity-50"><ImagePlus className="h-4 w-4" />{batchItems.length ? "Choose images" : "Choose up to 50 images"}</button>
+            <button type="button" disabled={isBatchProcessing} onClick={() => batchFileInputRef.current?.click()} className="inline-flex min-h-10 items-center gap-2 rounded-xl bg-violet-600 px-4 text-sm font-semibold text-white transition hover:bg-violet-500 disabled:opacity-50"><ImagePlus className="h-4 w-4" />{batchItems.length ? "Choose images" : `Choose up to ${stageFeatures.batch_max} images`}</button>
           </div>
 
           {/* Batch Stage Selector */}
@@ -1177,16 +1305,34 @@ export function BackgroundRemoverStudio() {
                     </button>
                     <button
                       type="button"
+                      disabled={!stageFeatures.erase_restore}
                       onClick={() => setStudioView("brush")}
-                      className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 transition-colors ${
+                      className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
                         studioView === "brush"
                           ? "bg-violet-600 text-white"
                           : "text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100"
                       }`}
                     >
-                      <Brush className="h-3.5 w-3.5" />
+                      {stageFeatures.erase_restore ? (
+                        <Brush className="h-3.5 w-3.5" />
+                      ) : (
+                        <Lock className="h-3.5 w-3.5" />
+                      )}
                       Touch-Up Brush
                     </button>
+                    {!stageFeatures.erase_restore && (() => {
+                      const req = findUpgradeStageForFeature("erase_restore");
+                      return (
+                        <button
+                          type="button"
+                          onClick={() => setTier(req.id)}
+                          className="ml-1 inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-amber-700 hover:bg-amber-50 dark:text-amber-300 dark:hover:bg-amber-950/40"
+                        >
+                          <Lock className="h-3 w-3" />
+                          Available in {req.name}
+                        </button>
+                      );
+                    })()}
                   </div>
 
                   {processingMs !== null && (
@@ -1266,7 +1412,9 @@ export function BackgroundRemoverStudio() {
                       type="button"
                       onClick={() => {
                         setBackdropMode("color");
-                        setExportFormat("jpeg");
+                        if (stageFeatures.formats.includes("jpg")) {
+                          setExportFormat("jpg");
+                        }
                       }}
                       className={`rounded-lg py-1.5 transition-colors ${
                         backdropMode === "color"
@@ -1362,59 +1510,79 @@ export function BackgroundRemoverStudio() {
 
               {/* Edge Refinement Sliders */}
               <div className="border-t border-zinc-200 dark:border-zinc-800 pt-4 space-y-3.5">
-                <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
-                  <SlidersHorizontal className="h-3.5 w-3.5" />
-                  Edge Refinement
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
+                    <SlidersHorizontal className="h-3.5 w-3.5" />
+                    Edge Refinement
+                  </div>
+                  {!stageFeatures.edge_sliders && (() => {
+                    const req = findUpgradeStageForFeature("edge_sliders");
+                    return (
+                      <button
+                        type="button"
+                        onClick={() => setTier(req.id)}
+                        className="inline-flex items-center gap-1 rounded-md border border-amber-300/70 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800 hover:bg-amber-100 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-300"
+                      >
+                        <Lock className="h-3 w-3" />
+                        Available in {req.name}
+                      </button>
+                    );
+                  })()}
                 </div>
 
-                <div>
-                  <div className="flex justify-between text-xs mb-1">
-                    <span>Feather</span>
-                    <span className="font-mono text-zinc-500">{feather}px</span>
+                <div className={!stageFeatures.edge_sliders ? "opacity-50 pointer-events-none select-none space-y-3.5" : "space-y-3.5"}>
+                  <div>
+                    <div className="flex justify-between text-xs mb-1">
+                      <span>Feather</span>
+                      <span className="font-mono text-zinc-500">{feather}px</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={20}
+                      step={1}
+                      disabled={!stageFeatures.edge_sliders}
+                      value={feather}
+                      onChange={(e) => setFeather(Number(e.target.value))}
+                      className="w-full accent-violet-600"
+                    />
                   </div>
-                  <input
-                    type="range"
-                    min={0}
-                    max={20}
-                    step={1}
-                    value={feather}
-                    onChange={(e) => setFeather(Number(e.target.value))}
-                    className="w-full accent-violet-600"
-                  />
-                </div>
 
-                <div>
-                  <div className="flex justify-between text-xs mb-1">
-                    <span>Smooth</span>
-                    <span className="font-mono text-zinc-500">{smooth}</span>
+                  <div>
+                    <div className="flex justify-between text-xs mb-1">
+                      <span>Smooth</span>
+                      <span className="font-mono text-zinc-500">{smooth}</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={10}
+                      step={1}
+                      disabled={!stageFeatures.edge_sliders}
+                      value={smooth}
+                      onChange={(e) => setSmooth(Number(e.target.value))}
+                      className="w-full accent-violet-600"
+                    />
                   </div>
-                  <input
-                    type="range"
-                    min={0}
-                    max={10}
-                    step={1}
-                    value={smooth}
-                    onChange={(e) => setSmooth(Number(e.target.value))}
-                    className="w-full accent-violet-600"
-                  />
-                </div>
 
-                <div>
-                  <div className="flex justify-between text-xs mb-1">
-                    <span>Shift Edge</span>
-                    <span className="font-mono text-zinc-500">
-                      {shiftEdge > 0 ? `+${shiftEdge}` : shiftEdge}px
-                    </span>
+                  <div>
+                    <div className="flex justify-between text-xs mb-1">
+                      <span>Shift Edge</span>
+                      <span className="font-mono text-zinc-500">
+                        {shiftEdge > 0 ? `+${shiftEdge}` : shiftEdge}px
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={-10}
+                      max={10}
+                      step={1}
+                      disabled={!stageFeatures.edge_sliders}
+                      value={shiftEdge}
+                      onChange={(e) => setShiftEdge(Number(e.target.value))}
+                      className="w-full accent-violet-600"
+                    />
                   </div>
-                  <input
-                    type="range"
-                    min={-10}
-                    max={10}
-                    step={1}
-                    value={shiftEdge}
-                    onChange={(e) => setShiftEdge(Number(e.target.value))}
-                    className="w-full accent-violet-600"
-                  />
                 </div>
               </div>
 
@@ -1452,7 +1620,22 @@ export function BackgroundRemoverStudio() {
                   </div>
 
                   <div>
-                    <div className="text-xs mb-1.5">Drop Shadow</div>
+                    <div className="flex items-center justify-between gap-2 text-xs mb-1.5">
+                      <span>Drop Shadow</span>
+                      {!stageFeatures.drop_shadow && (() => {
+                        const req = findUpgradeStageForFeature("drop_shadow");
+                        return (
+                          <button
+                            type="button"
+                            onClick={() => setTier(req.id)}
+                            className="inline-flex items-center gap-1 rounded-md border border-amber-300/70 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800 hover:bg-amber-100 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-300"
+                          >
+                            <Lock className="h-3 w-3" />
+                            Available in {req.name}
+                          </button>
+                        );
+                      })()}
+                    </div>
                     <div className="grid grid-cols-3 gap-1.5 text-xs">
                       {(
                         [
@@ -1464,8 +1647,9 @@ export function BackgroundRemoverStudio() {
                         <button
                           key={opt.id}
                           type="button"
+                          disabled={!stageFeatures.drop_shadow}
                           onClick={() => setShadowPreset(opt.id)}
-                          className={`rounded-lg border py-1.5 font-medium transition-colors ${
+                          className={`rounded-lg border py-1.5 font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
                             shadowPreset === opt.id
                               ? "border-violet-500 bg-violet-50 dark:bg-violet-950/30 text-violet-700 dark:text-violet-300"
                               : "border-zinc-200 dark:border-zinc-800"
@@ -1523,34 +1707,51 @@ export function BackgroundRemoverStudio() {
                     </label>
                   )}
 
-                  <div className="grid grid-cols-2 gap-2 text-xs">
-                    <button
-                      type="button"
-                      onClick={() => setExportFormat("png")}
-                      className={`rounded-lg border py-2 font-medium ${
-                        exportFormat === "png"
-                          ? "border-violet-500 bg-violet-50 dark:bg-violet-950/30 text-violet-700 dark:text-violet-300"
-                          : "border-zinc-200 dark:border-zinc-800"
-                      }`}
-                    >
-                      PNG
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setExportFormat("jpeg")}
-                      className={`rounded-lg border py-2 font-medium ${
-                        exportFormat === "jpeg"
-                          ? "border-violet-500 bg-violet-50 dark:bg-violet-950/30 text-violet-700 dark:text-violet-300"
-                          : "border-zinc-200 dark:border-zinc-800"
-                      }`}
-                    >
-                      JPEG (96%)
-                    </button>
+                  <div className="grid grid-cols-4 gap-1.5 text-xs">
+                    {(["png", "jpg", "webp", "tiff"] as const).map((fmt) => {
+                      const allowed = stageFeatures.formats.includes(fmt);
+                      const upgrade = allowed ? null : findUpgradeStageForFormat(fmt);
+                      return (
+                        <button
+                          key={fmt}
+                          type="button"
+                          onClick={() => {
+                            if (allowed) {
+                              setExportFormat(fmt);
+                            } else if (upgrade) {
+                              setTier(upgrade.id);
+                            }
+                          }}
+                          title={
+                            allowed
+                              ? `Export ${fmt.toUpperCase()}`
+                              : `Available in ${upgrade?.name}`
+                          }
+                          className={`flex flex-col items-center justify-center rounded-lg border py-2 font-medium transition-colors ${
+                            !allowed
+                              ? "border-zinc-200/70 bg-zinc-50 text-zinc-400 dark:border-zinc-800 dark:bg-zinc-900/60"
+                              : exportFormat === fmt
+                              ? "border-violet-500 bg-violet-50 dark:bg-violet-950/30 text-violet-700 dark:text-violet-300"
+                              : "border-zinc-200 dark:border-zinc-800"
+                          }`}
+                        >
+                          <span className="inline-flex items-center gap-1 uppercase">
+                            {!allowed && <Lock className="h-3 w-3" />}
+                            {fmt}
+                          </span>
+                          {!allowed && upgrade && (
+                            <span className="text-[9px] font-normal text-amber-600 dark:text-amber-400 leading-tight mt-0.5">
+                              {upgrade.name}
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
                   </div>
 
-                  {exportFormat === "jpeg" && backdropMode === "transparent" && (
+                  {exportFormat === "jpg" && backdropMode === "transparent" && (
                     <p className="text-[11px] text-amber-600 dark:text-amber-400">
-                      JPEG does not support transparency and will fill the background with{" "}
+                      JPG does not support transparency and will fill the background with{" "}
                       <span className="font-mono">{bgColor}</span>. Use PNG for a transparent cutout.
                     </p>
                   )}
@@ -1565,7 +1766,7 @@ export function BackgroundRemoverStudio() {
                       {isDownloadingBg ? (
                         <>
                           <Loader2 className="h-4 w-4 animate-spin" />
-                          Compositing JPEG...
+                          Compositing JPG...
                         </>
                       ) : (
                         <>
@@ -1577,24 +1778,44 @@ export function BackgroundRemoverStudio() {
                       )}
                     </button>
 
-                    <button
-                      type="button"
-                      onClick={handleDownloadMask}
-                      disabled={isDownloadingMask}
-                      className="w-full flex items-center justify-center gap-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800/60 hover:bg-zinc-100 dark:hover:bg-zinc-800 px-4 py-2 text-xs font-semibold text-zinc-700 dark:text-zinc-200 transition-colors disabled:opacity-50"
-                    >
-                      {isDownloadingMask ? (
-                        <>
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          Exporting mask...
-                        </>
-                      ) : (
-                        <>
-                          <Download className="h-3.5 w-3.5" />
-                          Download mask (PNG)
-                        </>
-                      )}
-                    </button>
+                    <div className="space-y-1">
+                      <button
+                        type="button"
+                        onClick={handleDownloadMask}
+                        disabled={isDownloadingMask || !stageFeatures.mask_export}
+                        className="w-full flex items-center justify-center gap-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800/60 hover:bg-zinc-100 dark:hover:bg-zinc-800 px-4 py-2 text-xs font-semibold text-zinc-700 dark:text-zinc-200 transition-colors disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        {!stageFeatures.mask_export ? (
+                          <>
+                            <Lock className="h-3.5 w-3.5" />
+                            Download mask (PNG)
+                          </>
+                        ) : isDownloadingMask ? (
+                          <>
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            Exporting mask...
+                          </>
+                        ) : (
+                          <>
+                            <Download className="h-3.5 w-3.5" />
+                            Download mask (PNG)
+                          </>
+                        )}
+                      </button>
+                      {!stageFeatures.mask_export && (() => {
+                        const req = findUpgradeStageForFeature("mask_export");
+                        return (
+                          <button
+                            type="button"
+                            onClick={() => setTier(req.id)}
+                            className="w-full flex items-center justify-center gap-1 text-[11px] font-medium text-amber-700 hover:underline dark:text-amber-300"
+                          >
+                            <Lock className="h-3 w-3" />
+                            Available in {req.name}
+                          </button>
+                        );
+                      })()}
+                    </div>
                   </div>
 
                   <SendToToolBar
