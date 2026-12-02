@@ -2,7 +2,9 @@ from dataclasses import dataclass
 import ctypes
 import gc
 from io import BytesIO
+import logging
 import os
+from pathlib import Path
 import sys
 import time
 from typing import TYPE_CHECKING, Literal
@@ -12,6 +14,8 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 
 import numpy as np
 from PIL import Image, ImageFilter, ImageOps
+
+logger = logging.getLogger("zenvyra.bg_remover")
 
 if TYPE_CHECKING:
     from rembg.sessions.base import BaseSession
@@ -200,8 +204,9 @@ def _remove_post_matting_specks(
     alpha_f32: np.ndarray,
     orig_rgb: np.ndarray,
     head_box: tuple[int, int, int, int] | None = None,
+    flower_protected_full: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Fill internal body holes via binary_fill_holes and remove <25px specks outside zari/jewelry."""
+    """Remove disconnected low-alpha smudges below ears and tiny specks while protecting flowers & jewelry."""
     from scipy.ndimage import (  # pyrefly: ignore[untyped-import]
         binary_dilation,
         binary_fill_holes,
@@ -219,8 +224,8 @@ def _remove_post_matting_specks(
     if np.any(filled_mask):
         cleaned = np.where(filled_mask & (~solid_mask), 1.0, cleaned)
 
-    # Remove isolated alpha specks smaller than ~25px (scaled to image res) outside zari/jewelry zones
-    fg_bin = cleaned > 0.03
+    # Connected components on alpha > 0.05: keep main subject, drop disconnected smudges & specks
+    fg_bin = cleaned > 0.05
     labeled_fg, num_fg = label(fg_bin)
     if num_fg > 1:
         sizes = np.bincount(labeled_fg.ravel())
@@ -228,8 +233,9 @@ def _remove_post_matting_specks(
         largest_id = int(np.argmax(sizes))
         scale_sq = (max(cleaned.shape) / 1600.0) ** 2
         max_speck = max(25, min(150, round(25.0 * max(1.0, scale_sq))))
+        max_smudge = max(400, min(8000, round(400.0 * max(1.0, scale_sq))))
 
-        # Protect zari, gold embroidery, colorful sequins, and jewelry zones
+        # Protect zari, gold embroidery, jewelry, and first-pass flower/jasmine regions
         rgb_f32 = (
             orig_rgb.astype(np.float32) / 255.0
             if orig_rgb.dtype == np.uint8
@@ -247,19 +253,36 @@ def _remove_post_matting_specks(
             | ((luma > 0.60) & (chroma > 0.10))
         )
         zari_protected = binary_dilation(zari_jewelry, iterations=3)
+        zari_ids = set(np.unique(labeled_fg[zari_protected]).tolist())
+        flower_ids = (
+            set(np.unique(labeled_fg[flower_protected_full]).tolist())
+            if flower_protected_full is not None and np.any(flower_protected_full)
+            else set()
+        )
+        # Main sure-foreground component anchor
+        sure_fg_ids = set(np.unique(labeled_fg[cleaned >= 0.85]).tolist())
 
-        small_ids = [
-            idx
-            for idx in range(1, len(sizes))
-            if idx != largest_id and sizes[idx] <= max_speck
-        ]
-        if small_ids:
-            # Keep any small speck that overlaps a protected zari/jewelry zone
-            protected_ids = set(np.unique(labeled_fg[zari_protected]).tolist())
-            drop_ids = [idx for idx in small_ids if idx not in protected_ids]
-            if drop_ids:
-                drop_mask = np.isin(labeled_fg, drop_ids)
-                cleaned[drop_mask] = 0.0
+        sum_alpha = np.bincount(labeled_fg.ravel(), weights=cleaned.ravel())
+        drop_ids: list[int] = []
+        for idx in range(1, len(sizes)):
+            if idx == largest_id or sizes[idx] == 0:
+                continue
+            if idx in flower_ids:
+                continue
+            mean_alpha = float(sum_alpha[idx]) / float(sizes[idx])
+            touches_sure_fg = idx in sure_fg_ids
+            # Keep only components touching the main sure-foreground subject (or solid zari jewelry)
+            if not touches_sure_fg and (
+                mean_alpha < 0.40
+                or sizes[idx] <= max_speck
+                or (sizes[idx] < max_smudge and idx not in zari_ids)
+            ):
+                drop_ids.append(idx)
+
+        if drop_ids:
+            drop_mask = np.isin(labeled_fg, drop_ids)
+            cleaned[drop_mask] = 0.0
+            logger.info("Removed %d disconnected smudge/speck components", len(drop_ids))
 
     return cleaned
 
@@ -493,77 +516,6 @@ def _guided_filter_alpha_strips(
     return np.clip(refined, 0.0, 1.0).astype(np.float32)
 
 
-def _smoothstep(edge0: float, edge1: float, x: np.ndarray) -> np.ndarray:
-    """Cubic Hermite smoothstep interpolation mapped cleanly to [0, 1]."""
-    denom = max(edge1 - edge0, 1e-6)
-    t = np.clip((x - edge0) / denom, 0.0, 1.0)
-    return (t * t * (3.0 - 2.0 * t)).astype(np.float32)
-
-
-def _estimate_bg_colors(
-    working_rgb_f32: np.ndarray,
-    raw_mask_f32: np.ndarray,
-    head_box_work: tuple[int, int, int, int] | None = None,
-) -> np.ndarray:
-    """Estimate background color(s) from sure-background pixels via median or 3-cluster k-means."""
-    from scipy.ndimage import binary_dilation  # pyrefly: ignore[untyped-import]
-
-    dim = max(raw_mask_f32.shape)
-    dilate_iters = max(12, min(28, dim // 60))
-    sure_bg_global = ~binary_dilation(raw_mask_f32 > 0.02, iterations=dilate_iters)
-
-    samples = np.empty((0, 3), dtype=np.float32)
-    if head_box_work is not None:
-        wx0, wy0, wx1, wy1 = head_box_work
-        sure_bg_head = sure_bg_global[wy0:wy1, wx0:wx1]
-        if int(np.sum(sure_bg_head)) >= 300:
-            samples = working_rgb_f32[wy0:wy1, wx0:wx1][sure_bg_head]
-
-    if len(samples) < 300 and np.any(sure_bg_global):
-        samples = working_rgb_f32[sure_bg_global]
-
-    if len(samples) == 0:
-        # Fallback border ring pixels if subject fills frame
-        border = np.zeros_like(raw_mask_f32, dtype=bool)
-        border[:4, :] = True
-        border[-4:, :] = True
-        border[:, :4] = True
-        border[:, -4:] = True
-        samples = working_rgb_f32[border]
-
-    if len(samples) == 0:
-        return np.array([[1.0, 1.0, 1.0]], dtype=np.float32)
-
-    if len(samples) > 6000:
-        step = max(1, len(samples) // 6000)
-        samples = samples[::step]
-
-    if float(np.max(np.std(samples, axis=0))) <= 0.06:
-        return np.median(samples, axis=0, keepdims=True).astype(np.float32)
-
-    # Non-uniform background: deterministic 3-cluster k-means seeded by luminance quantiles
-    luma = 0.299 * samples[:, 0] + 0.587 * samples[:, 1] + 0.114 * samples[:, 2]
-    order = np.argsort(luma)
-    q_indices = [
-        int(0.15 * (len(order) - 1)),
-        int(0.50 * (len(order) - 1)),
-        int(0.85 * (len(order) - 1)),
-    ]
-    centers = samples[order[q_indices]].astype(np.float32, copy=True)
-    for _ in range(12):
-        dists = np.linalg.norm(samples[:, None, :] - centers[None, :, :], axis=2)
-        nearest = np.argmin(dists, axis=1)
-        updated = [
-            samples[nearest == idx].mean(axis=0)
-            for idx in range(len(centers))
-            if np.any(nearest == idx)
-        ]
-        if not updated:
-            break
-        centers = np.stack(updated, axis=0).astype(np.float32)
-    return centers
-
-
 def _detect_head_region(
     working_rgb_f32: np.ndarray,
     raw_mask_f32: np.ndarray,
@@ -652,8 +604,8 @@ def _detect_head_region(
     cx = 0.5 * (fx0 + fx1)
     cy = 0.5 * (fy0 + fy1)
 
-    hx0 = max(0, round(cx - 0.80 * fw))
-    hx1 = min(full_w, round(cx + 0.80 * fw))
+    hx0 = max(0, round(cx - 1.05 * fw))
+    hx1 = min(full_w, round(cx + 1.05 * fw))
     hy0 = max(0, round(cy - 0.90 * fh))
     hy1 = min(full_h, round(cy + 0.65 * fh))
     if hx1 - hx0 < 64 or hy1 - hy0 < 64:
@@ -695,17 +647,16 @@ def _make_feathered_ellipse_mask(
     return np.clip(blurred * edge_taper, 0.0, 1.0).astype(np.float32)
 
 
-def _compute_head_haze_scale(
-    solve_rgb: np.ndarray,
-    solve_mask: np.ndarray,
-    sure_fg: np.ndarray,
+def _build_face_and_flower_masks(
+    orig_rgb: np.ndarray,
+    first_pass_mask: np.ndarray,
     face_box_crop: tuple[float, float, float, float],
     scale_band: float,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Softly fade only bright low-saturation haze while preserving dark hair (V<0.45), face, and flowers."""
+) -> tuple[np.ndarray, np.ndarray]:
+    """Build inscribed face ellipse exclusion mask and dilated (~10px) jasmine/flower mask."""
     from scipy.ndimage import binary_dilation  # pyrefly: ignore[untyped-import]
 
-    h, w = solve_mask.shape
+    h, w = first_pass_mask.shape
     fx0, fy0, fx1, fy1 = face_box_crop
     yy, xx = np.ogrid[:h, :w]
     cx = 0.5 * (fx0 + fx1)
@@ -714,103 +665,146 @@ def _compute_head_haze_scale(
     ry = max(1.0, 0.48 * (fy1 - fy0))
     face_mask = (((xx - cx) / rx) ** 2 + ((yy - cy) / ry) ** 2) <= 1.0
 
-    val = solve_rgb.max(axis=2)
-    min_rgb = solve_rgb.min(axis=2)
+    val = orig_rgb.max(axis=2)
+    min_rgb = orig_rgb.min(axis=2)
     sat = np.where(val > 1e-6, (val - min_rgb) / np.maximum(val, 1e-6), 0.0)
 
-    # Protect real white/chromatic flowers (jasmine garland & crown flowers)
-    protect_px = max(8, round(10.0 * scale_band))
-    real_flower_obj = (solve_mask > 0.90) & (
-        (val > 0.70) | ((val > 0.45) & (sat > 0.14))
+    protect_px = max(3, round(4.0 * scale_band))
+    first_pass_flower = (
+        (first_pass_mask > 0.90)
+        & (val > 0.80)
+        & (sat < 0.20)
+        & ((orig_rgb[:, :, 0] - orig_rgb[:, :, 2]) > 0.02)
     )
     flower_protected = (
-        binary_dilation(real_flower_obj, iterations=protect_px)
-        if np.any(real_flower_obj)
+        binary_dilation(first_pass_flower, iterations=protect_px)
+        if np.any(first_pass_flower)
         else np.zeros((h, w), dtype=bool)
     )
+    return face_mask, flower_protected
 
-    # Soft haze attenuation: only bright low-saturation pixels fade gently; dark hair (V < 0.45) untouched
-    haze_reduction = (
-        0.60 * _smoothstep(0.55, 0.85, val) * (1.0 - _smoothstep(0.15, 0.35, sat))
+
+def _apply_head_bg_defringe(
+    fg_rgb_crop: np.ndarray,
+    alpha_crop: np.ndarray,
+    orig_crop: np.ndarray,
+    first_pass_crop: np.ndarray,
+    face_box_crop: tuple[float, float, float, float],
+    *,
+    debug_dir: Path | None = None,
+) -> tuple[np.ndarray, np.ndarray, int, int]:
+    """Solve F=(I-(1-a)B)/max(a,0.05) inside feathered head mask and attenuate bright gray haze."""
+    from scipy.ndimage import (  # pyrefly: ignore[untyped-import]
+        binary_erosion,
+        distance_transform_edt,
+        gaussian_filter,
     )
-    soft_scale = (1.0 - haze_reduction).astype(np.float32)
 
-    protected = (val < 0.45) | sure_fg | face_mask | flower_protected
-    haze_scale = np.where(protected, 1.0, soft_scale).astype(np.float32)
-    return haze_scale, face_mask, flower_protected
-
-
-def _darken_hair_edges(
-    head_fg: np.ndarray,
-    head_alpha: np.ndarray,
-    sure_fg: np.ndarray,
-    face_mask: np.ndarray,
-    flower_protected: np.ndarray,
-) -> np.ndarray:
-    """Blend partial hair-edge RGB (alpha < 0.8) 40% toward nearest sure-foreground interior hair."""
-    from scipy.ndimage import distance_transform_edt  # pyrefly: ignore[untyped-import]
-
-    fg_luma = (
-        0.299 * head_fg[:, :, 0]
-        + 0.587 * head_fg[:, :, 1]
-        + 0.114 * head_fg[:, :, 2]
+    crop_h, crop_w = alpha_crop.shape
+    scale_band = max(1.0, min(1.3, max(crop_h, crop_w) / 1400.0))
+    head_mask = _make_feathered_ellipse_mask(crop_h, crop_w, falloff_px=40)
+    face_mask, flower_protected = _build_face_and_flower_masks(
+        orig_crop, first_pass_crop, face_box_crop, scale_band
     )
-    hair_core = (
-        sure_fg
-        & (head_alpha >= 0.85)
-        & (~face_mask)
+
+    # 1. Estimate smooth background color map B from alpha < 0.02 via nearest-neighbor + Gaussian blur
+    bg_seed = alpha_crop < 0.02
+    if not np.any(bg_seed):
+        thresh = float(np.percentile(alpha_crop, 10))
+        bg_seed = alpha_crop <= thresh
+
+    bg_idx = distance_transform_edt(
+        ~bg_seed, return_distances=False, return_indices=True
+    )
+    if isinstance(bg_idx, np.ndarray):
+        b_nn = orig_crop[bg_idx[0], bg_idx[1]]
+    else:
+        b_nn = orig_crop
+    b_map = np.stack(
+        [gaussian_filter(b_nn[:, :, c], sigma=15.0) for c in range(3)], axis=2
+    ).astype(np.float32)
+
+    # 2. Solve compositing equation F = (I - (1 - alpha) * B) / max(alpha, 0.05) inside head mask
+    band = (
+        (alpha_crop > 0.03)
+        & (alpha_crop < 0.97)
+        & (head_mask > 0.01)
         & (~flower_protected)
-        & (fg_luma < 0.42)
-    )
-    if not np.any(hair_core):
-        hair_core = (
-            (head_alpha >= 0.92)
-            & (~face_mask)
-            & (~flower_protected)
-            & (fg_luma < 0.40)
-        )
-    if not np.any(hair_core):
-        return head_fg
-
-    dh_res = distance_transform_edt(
-        ~hair_core, return_distances=True, return_indices=True
-    )
-    if not (isinstance(dh_res, tuple) and len(dh_res) == 2):
-        return head_fg
-
-    dh_dist, dh_idx = dh_res
-    reach = max(20.0, min(56.0, max(head_alpha.shape) / 26.0))
-    nearest_rgb = head_fg[dh_idx[0], dh_idx[1]]
-    nearest_luma = fg_luma[dh_idx[0], dh_idx[1]]
-    fg_chroma = head_fg.max(axis=2) - head_fg.min(axis=2)
-
-    hair_edge = (
-        (head_alpha > 0.0)
-        & (head_alpha < 0.85)
         & (~face_mask)
-        & (~flower_protected)
-        & (dh_dist > 0.0)
-        & (dh_dist <= reach)
-        & (fg_luma > nearest_luma)
     )
-    strong_glow = (
-        (head_alpha > 0.0)
-        & (head_alpha < 0.92)
-        & (~face_mask)
-        & (~flower_protected)
-        & (dh_dist > 0.0)
-        & (dh_dist <= reach)
-        & (fg_luma > 0.32)
-        & (fg_luma > nearest_luma)
-        & (fg_chroma < 0.10)
-    )
-    target_mask = hair_edge | strong_glow
-    if not np.any(target_mask):
-        return head_fg
+    step2_count = int(np.sum(band))
+    denom = np.maximum(alpha_crop, 0.05)[:, :, None]
+    f_solved = np.clip(
+        (orig_crop - (1.0 - alpha_crop[:, :, None]) * b_map) / denom, 0.0, 1.0
+    ).astype(np.float32)
 
-    weight = np.where(strong_glow, 0.70, 0.40)[:, :, None]
-    blended = (1.0 - weight) * head_fg + weight * nearest_rgb
-    return np.where(target_mask[:, :, None], blended, head_fg).astype(np.float32)
+    fg_out = np.where(
+        band[:, :, None],
+        (1.0 - head_mask[:, :, None]) * fg_rgb_crop
+        + head_mask[:, :, None] * f_solved,
+        fg_rgb_crop,
+    ).astype(np.float32)
+
+    # 3-4. If solved F is bright & low-sat (V>0.6, S<0.25), remove haze (alpha *= 0.2); keep V<0.4 dark hair
+    f_val = f_solved.max(axis=2)
+    f_min = f_solved.min(axis=2)
+    f_sat = np.where(f_val > 1e-6, (f_val - f_min) / np.maximum(f_val, 1e-6), 0.0)
+    bright_haze = band & (f_val >= 0.40) & (f_val > 0.60) & (f_sat < 0.25)
+    step3_count = int(np.sum(bright_haze))
+
+    attenuated_alpha = (1.0 - head_mask) * alpha_crop + head_mask * (alpha_crop * 0.20)
+    alpha_out = np.where(bright_haze, attenuated_alpha, alpha_crop).astype(np.float32)
+
+    def _smoothstep(edge0: float, edge1: float, x: np.ndarray) -> np.ndarray:
+        t = np.clip((x - edge0) / max(edge1 - edge0, 1e-6), 0.0, 1.0)
+        return (t * t * (3.0 - 2.0 * t)).astype(np.float32)
+
+    dist_bg = np.linalg.norm(orig_crop - b_map, axis=2)
+    wallness = 1.0 - _smoothstep(0.05, 0.18, dist_bg)
+    eligible = (~face_mask) & (~flower_protected) & (orig_crop.max(axis=2) > 0.45)
+    wall_kill = wallness * head_mask * eligible
+    alpha_out = (alpha_out * (1.0 - 0.95 * wall_kill)).astype(np.float32)
+    print(f"[bg_remover] Head wall_kill>0.5 pixels: {int(np.sum(wall_kill > 0.5))}")
+
+    lum_i = 0.299*orig_crop[:,:,0] + 0.587*orig_crop[:,:,1] + 0.114*orig_crop[:,:,2]
+    lum_b = 0.299*b_map[:,:,0] + 0.587*b_map[:,:,1] + 0.114*b_map[:,:,2]
+    chroma_i = orig_crop.max(axis=2) - orig_crop.min(axis=2)
+    warm = orig_crop[:,:,0] - orig_crop[:,:,2]
+    interior = binary_erosion(alpha_crop >= 0.97, iterations=4) & (lum_i < 0.50)
+    hair_core = interior & (~face_mask) & (lum_i < 0.30) & (chroma_i < 0.20)
+    diff_count = 0
+    if np.any(hair_core):
+        hc_idx = distance_transform_edt(~hair_core, return_distances=False, return_indices=True)
+        if isinstance(hc_idx, np.ndarray):
+            hair_rgb = orig_crop[hc_idx[0], hc_idx[1]]
+            hair_lum = np.clip(0.299*hair_rgb[:,:,0] + 0.587*hair_rgb[:,:,1] + 0.114*hair_rgb[:,:,2], 0.02, 0.30)
+            a_diff = np.clip((lum_b - lum_i) / np.maximum(lum_b - hair_lum, 0.25), 0.0, 1.0)
+            eligible_d = (~face_mask) & (~flower_protected) & (~interior) & (lum_b > 0.55) & (warm < 0.02) & (chroma_i < 0.18)
+            w_d = head_mask * eligible_d.astype(np.float32)
+            a_new = np.minimum(alpha_out, a_diff)
+            alpha_out = ((1.0 - w_d) * alpha_out + w_d * a_new).astype(np.float32)
+            fg_out = ((1.0 - w_d[:,:,None]) * fg_out + w_d[:,:,None] * hair_rgb).astype(np.float32)
+            diff_count = int(np.sum(w_d > 0.5))
+    print(f"[bg_remover] Head diff-matting pixels (>0.5): {diff_count}")
+
+    print(
+        f"Head bg-defringe: step2_rgb={step2_count} pixels, step3_alpha={step3_count} pixels in {crop_w}x{crop_h} head mask"
+    )
+
+    if debug_dir is not None:
+        debug_dir.mkdir(parents=True, exist_ok=True)
+        Image.fromarray(
+            np.clip(np.rint(head_mask * 255.0), 0, 255).astype(np.uint8), mode="L"
+        ).save(debug_dir / "debug_head_mask.png")
+        Image.fromarray(
+            np.clip(np.rint(b_map * 255.0), 0, 255).astype(np.uint8), mode="RGB"
+        ).save(debug_dir / "debug_b_map.png")
+        head_black = np.clip(
+            np.rint(fg_out * alpha_out[:, :, None] * 255.0), 0, 255
+        ).astype(np.uint8)
+        Image.fromarray(head_black, mode="RGB").save(debug_dir / "debug_head_black.png")
+
+    return fg_out, alpha_out, step2_count, step3_count
 
 
 def _apply_head_matting_pass_f32(
@@ -819,28 +813,28 @@ def _apply_head_matting_pass_f32(
     raw_mask_f32: np.ndarray,
     body_rgb_f32: np.ndarray,
     body_alpha_f32: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray, tuple[int, int, int, int] | None]:
-    """Run wide-trimap head PyMatting pass with soft haze cleanup and feathered ellipse blend."""
-    from scipy.ndimage import binary_dilation, binary_erosion  # pyrefly: ignore[untyped-import]
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    tuple[int, int, int, int] | None,
+    tuple[int, int, int, int] | None,
+]:
+    """Run wide-trimap head PyMatting pass with jasmine boost and feathered ellipse merge."""
+    from scipy.ndimage import (  # pyrefly: ignore[untyped-import]
+        binary_dilation,
+        binary_erosion,
+        gaussian_filter,
+    )
 
     full_h, full_w = orig_rgb_full_f32.shape[:2]
     regions = _detect_head_region(working_rgb_f32, raw_mask_f32, (full_w, full_h))
     if regions is None:
-        return body_rgb_f32, body_alpha_f32, None
+        print("[bg_remover] _apply_head_matting_pass_f32: regions is None")
+        return body_rgb_f32, body_alpha_f32, None, None
 
     head_box, face_box = regions
     hx0, hy0, hx1, hy1 = head_box
     fx0, fy0, fx1, fy1 = face_box
-
-    w_h, w_w = raw_mask_f32.shape
-    head_box_work = (
-        max(0, round(hx0 * w_w / float(full_w))),
-        max(0, round(hy0 * w_h / float(full_h))),
-        min(w_w, round(hx1 * w_w / float(full_w))),
-        min(w_h, round(hy1 * w_h / float(full_h))),
-    )
-    bg_colors = _estimate_bg_colors(working_rgb_f32, raw_mask_f32, head_box_work)
-    has_light_bg = bool(np.any(np.max(bg_colors, axis=1) >= 0.45))
 
     head_orig_f32 = orig_rgb_full_f32[hy0:hy1, hx0:hx1]
     full_init_mask = _resize_f32(raw_mask_f32, (full_w, full_h))
@@ -874,14 +868,15 @@ def _apply_head_matting_pass_f32(
     sure_fg = binary_erosion(solve_mask >= 0.90, iterations=erode_px)
     sure_bg = ~binary_dilation(solve_mask > 0.05, iterations=dilate_px)
     if not np.any(sure_fg) or not np.any(sure_bg):
-        return body_rgb_f32, body_alpha_f32, head_box
+        return body_rgb_f32, body_alpha_f32, head_box, face_box
 
     trimap = np.full(solve_mask.shape, 0.5, dtype=np.float64)
     trimap[sure_bg] = 0.0
     trimap[sure_fg] = 1.0
     unknown_frac = float(np.mean(trimap == 0.5))
     if unknown_frac <= 0.0 or unknown_frac > 0.65:
-        return body_rgb_f32, body_alpha_f32, head_box
+        print(f"[bg_remover] _apply_head_matting_pass_f32: unknown_frac={unknown_frac:.4f} out of range")
+        return body_rgb_f32, body_alpha_f32, head_box, face_box
 
     try:
         import pymatting  # pyrefly: ignore[untyped-import]
@@ -907,16 +902,32 @@ def _apply_head_matting_pass_f32(
                 cg_kwargs={"maxiter": 3500, "rtol": 5e-4},
             )
 
-        haze_scale, face_mask, flower_protected = _compute_head_haze_scale(
-            solve_rgb, solve_mask, sure_fg, face_box_crop, scale_band
+        head_alpha_raw = np.clip(head_alpha_f64, 0.0, 1.0).astype(np.float32)
+        body_alpha_sub_full = body_alpha_f32[hy0:hy1, hx0:hx1]
+        body_alpha_solve = (
+            _resize_f32(body_alpha_sub_full, (s_w, s_h))
+            if body_alpha_sub_full.shape != (s_h, s_w)
+            else body_alpha_sub_full
         )
-        if not has_light_bg:
-            haze_scale = np.ones_like(haze_scale)
 
-        # Keep head_alpha smooth float32 (no hard cutoff / thresholding on hair alpha)
-        head_alpha = np.clip(head_alpha_f64, 0.0, 1.0) * haze_scale.astype(np.float64)
+        # In solid/flower regions keep max(body, head); in outer hair/edge band trust higher-res head alpha
+        face_mask_solve, flower_prot_solve = _build_face_and_flower_masks(
+            solve_rgb, solve_mask, face_box_crop, scale_band
+        )
+        prot_w = gaussian_filter(
+            (sure_fg | face_mask_solve | flower_prot_solve).astype(np.float32),
+            sigma=max(4.0, 6.0 * scale_band),
+        )
+        merged_solve = np.maximum(body_alpha_solve, head_alpha_raw)
+        head_alpha = np.clip(
+            (1.0 - prot_w) * head_alpha_raw + prot_w * merged_solve, 0.0, 1.0
+        ).astype(np.float64)
 
-        # Estimate foreground colors AFTER soft haze removal so edge pixels take hair color
+        # Boost jasmine/flower zone slightly (min(1, alpha * 1.25)) so garland is never ghostly
+        orig_val_crop = solve_rgb.max(axis=2)
+        jasmine_zone = flower_prot_solve & (~face_mask_solve) & (orig_val_crop > 0.55)
+        head_alpha = np.where(jasmine_zone, np.minimum(1.0, head_alpha * 1.25), head_alpha)
+
         fg_core = binary_erosion(head_alpha >= 0.97, iterations=3)
         alpha_for_ml = (
             np.where(fg_core, 1.0, np.minimum(head_alpha, 0.72))
@@ -926,41 +937,29 @@ def _apply_head_matting_pass_f32(
         head_fg = np.clip(
             pymatting.estimate_foreground_ml(solve_rgb_f64, alpha_for_ml), 0.0, 1.0
         ).astype(np.float32)
-
-        head_fg = _darken_hair_edges(
-            head_fg, head_alpha, sure_fg, face_mask, flower_protected
-        )
         head_alpha_f32 = head_alpha.astype(np.float32)
-    except Exception:
-        return body_rgb_f32, body_alpha_f32, head_box
+    except Exception as exc:
+        print(f"[bg_remover] _apply_head_matting_pass_f32 exception: {exc!r}")
+        return body_rgb_f32, body_alpha_f32, head_box, face_box
 
     if head_alpha_f32.shape != (orig_crop_h, orig_crop_w):
         head_alpha_f32 = _resize_f32(head_alpha_f32, (orig_crop_w, orig_crop_h))
         head_fg = _resize_f32(head_fg, (orig_crop_w, orig_crop_h))
-        haze_scale = _resize_f32(haze_scale, (orig_crop_w, orig_crop_h))
 
-    # Merge via max() inside crop, then blend seamlessly into full image with ~40px feathered ellipse
+    # Blend head pass seamlessly into full-image pass using ~40px Gaussian-blurred ellipse
     blend_w = _make_feathered_ellipse_mask(orig_crop_h, orig_crop_w, falloff_px=40)
     body_alpha_sub = body_alpha_f32[hy0:hy1, hx0:hx1]
     body_rgb_sub = body_rgb_f32[hy0:hy1, hx0:hx1]
-
-    merged_head_alpha = np.maximum(body_alpha_sub, head_alpha_f32) * haze_scale
-    head_blended_rgb = _blend_fg_with_original(head_fg, head_orig_f32, merged_head_alpha)
-    keep_body = (body_alpha_sub > head_alpha_f32) & (haze_scale > 0.85)
-    final_head_rgb = np.where(
-        keep_body[:, :, None],
-        body_rgb_sub,
-        head_blended_rgb,
-    )
+    final_head_rgb = _blend_fg_with_original(head_fg, head_orig_f32, head_alpha_f32)
 
     body_alpha_f32[hy0:hy1, hx0:hx1] = (
-        (1.0 - blend_w) * body_alpha_sub + blend_w * merged_head_alpha
+        (1.0 - blend_w) * body_alpha_sub + blend_w * head_alpha_f32
     )
     body_rgb_f32[hy0:hy1, hx0:hx1] = (
         (1.0 - blend_w[:, :, None]) * body_rgb_sub
         + blend_w[:, :, None] * final_head_rgb
     )
-    return body_rgb_f32, body_alpha_f32, head_box
+    return body_rgb_f32, body_alpha_f32, head_box, face_box
 
 
 def _apply_matte_full_res_f32(
@@ -991,6 +990,39 @@ def _apply_matte_full_res_f32(
     return out_rgb_f32, full_alpha_f32
 
 
+def _build_flower_protected_full(
+    working_rgb_f32: np.ndarray,
+    raw_mask_f32: np.ndarray,
+    width: int,
+    height: int,
+) -> np.ndarray:
+    """Detect real jasmine/flower zones (first-pass > 0.90) dilated ~10 px at full resolution."""
+    from scipy.ndimage import binary_dilation  # pyrefly: ignore[untyped-import]
+
+    protect_full_px = max(
+        8, round(10.0 * max(1.0, min(1.3, max(width, height) / 1400.0)))
+    )
+    work_val = working_rgb_f32.max(axis=2)
+    work_sat = np.where(
+        work_val > 1e-6,
+        (work_val - working_rgb_f32.min(axis=2)) / np.maximum(work_val, 1e-6),
+        0.0,
+    )
+    work_flower_seed = (raw_mask_f32 > 0.90) & (
+        (work_val > 0.68) | ((work_val > 0.45) & (work_sat > 0.14))
+    )
+    iters = max(
+        3,
+        round(protect_full_px * max(raw_mask_f32.shape) / float(max(1, max(width, height)))),
+    )
+    work_prot = (
+        binary_dilation(work_flower_seed, iterations=iters)
+        if np.any(work_flower_seed)
+        else np.zeros_like(raw_mask_f32, dtype=bool)
+    )
+    return _resize_f32(work_prot.astype(np.float32), (width, height)) > 0.5
+
+
 def _render_low_ram_full_res(
     orig_rgb_u8: np.ndarray,
     working_rgb_f32: np.ndarray,
@@ -1000,10 +1032,9 @@ def _render_low_ram_full_res(
     feather: float,
     smooth: float,
     shift_edge: int,
+    debug_dir: Path | None = None,
 ) -> bytes:
     """Process full output resolution in low-RAM containers without allocating full float32 RGB frames."""
-    from scipy.ndimage import binary_erosion  # pyrefly: ignore[untyped-import]
-
     full_h, full_w = orig_rgb_u8.shape[:2]
     body_rgb_work, body_alpha_work = _fallback_edge_cleanup(working_rgb_f32, raw_mask_f32)
 
@@ -1023,54 +1054,60 @@ def _render_low_ram_full_res(
         hx0, hy0, hx1, hy1 = head_box
         fx0, fy0, fx1, fy1 = face_box
 
-        w_h, w_w = raw_mask_f32.shape
-        head_box_work = (
-            max(0, round(hx0 * w_w / float(full_w))),
-            max(0, round(hy0 * w_h / float(full_h))),
-            min(w_w, round(hx1 * w_w / float(full_w))),
-            min(w_h, round(hy1 * w_h / float(full_h))),
-        )
-        bg_colors = _estimate_bg_colors(working_rgb_f32, raw_mask_f32, head_box_work)
-        has_light_bg = bool(np.any(np.max(bg_colors, axis=1) >= 0.45))
-
         head_orig_f32 = orig_rgb_u8[hy0:hy1, hx0:hx1].astype(np.float32) / 255.0
         head_alpha_sub = full_alpha_f32[hy0:hy1, hx0:hx1].copy()
+        head_first_pass = _resize_f32(raw_mask_f32, (full_w, full_h))[hy0:hy1, hx0:hx1]
         crop_h, crop_w = head_alpha_sub.shape
         scale_band = max(1.0, min(1.3, max(crop_h, crop_w) / 1400.0))
-        sure_fg = binary_erosion(head_alpha_sub >= 0.90, iterations=round(16 * scale_band))
+        face_box_crop = (
+            float(fx0 - hx0),
+            float(fy0 - hy0),
+            float(fx1 - hx0),
+            float(fy1 - hy0),
+        )
+        face_mask, flower_protected = _build_face_and_flower_masks(
+            head_orig_f32, head_first_pass, face_box_crop, scale_band
+        )
 
-        haze_scale, face_mask, flower_protected = _compute_head_haze_scale(
-            head_orig_f32,
-            head_alpha_sub,
-            sure_fg,
-            (float(fx0 - hx0), float(fy0 - hy0), float(fx1 - hx0), float(fy1 - hy0)),
-            scale_band,
-        )
-        if not has_light_bg:
-            haze_scale = np.ones_like(haze_scale)
+        orig_val_crop = head_orig_f32.max(axis=2)
+        jasmine_zone = flower_protected & (~face_mask) & (orig_val_crop > 0.55)
+        boosted_head_alpha = np.where(
+            jasmine_zone, np.minimum(1.0, head_alpha_sub * 1.25), head_alpha_sub
+        ).astype(np.float32)
 
-        soft_head_alpha = np.clip(head_alpha_sub * haze_scale, 0.0, 1.0).astype(
-            np.float32
-        )
-        head_fg_crop, _ = _fallback_edge_cleanup(head_orig_f32, soft_head_alpha)
-        head_fg_crop = _darken_hair_edges(
-            head_fg_crop, soft_head_alpha, sure_fg, face_mask, flower_protected
-        )
-        head_fg_crop = _blend_fg_with_original(
-            head_fg_crop, head_orig_f32, soft_head_alpha, inplace=True
-        )
         head_blend_w = _make_feathered_ellipse_mask(crop_h, crop_w, falloff_px=40)
-        full_alpha_f32[hy0:hy1, hx0:hx1] = (
-            (1.0 - head_blend_w) * head_alpha_sub + head_blend_w * soft_head_alpha
+        head_fg_crop, _ = _fallback_edge_cleanup(head_orig_f32, boosted_head_alpha)
+        head_fg_crop = _blend_fg_with_original(
+            head_fg_crop, head_orig_f32, boosted_head_alpha, inplace=True
         )
-        del head_orig_f32
+        head_fg_crop, final_head_alpha, _, _ = _apply_head_bg_defringe(
+            head_fg_crop,
+            boosted_head_alpha,
+            head_orig_f32,
+            head_first_pass,
+            face_box_crop,
+            debug_dir=debug_dir,
+        )
+        full_alpha_f32[hy0:hy1, hx0:hx1] = (
+            (1.0 - head_blend_w) * head_alpha_sub + head_blend_w * final_head_alpha
+        )
+        del head_orig_f32, head_first_pass
 
-    full_alpha_f32 = _remove_post_matting_specks(
-        full_alpha_f32, orig_rgb_u8, head_box=head_box
+    flower_protected_full = _build_flower_protected_full(
+        working_rgb_f32, raw_mask_f32, full_w, full_h
     )
+    full_alpha_f32 = _remove_post_matting_specks(
+        full_alpha_f32, orig_rgb_u8, head_box=head_box, flower_protected_full=flower_protected_full
+    )
+    del flower_protected_full
     full_alpha_f32 = _refine_alpha_f32(
         full_alpha_f32, feather=feather, smooth=smooth, shift_edge=shift_edge
     )
+    if debug_dir is not None:
+        debug_dir.mkdir(parents=True, exist_ok=True)
+        Image.fromarray(
+            np.clip(np.rint(full_alpha_f32 * 255.0), 0, 255).astype(np.uint8), mode="L"
+        ).save(debug_dir / "debug_alpha.png")
 
     edge_rgb_full = _resize_f32(body_rgb_work, (full_w, full_h))
     del body_rgb_work, body_alpha_work
@@ -1163,9 +1200,11 @@ def process_background_removal(
     feather: float = 0.0,
     smooth: float = 0.0,
     shift_edge: int = 0,
+    debug_dir: Path | str | None = None,
 ) -> BgRemovalResult:
     """Remove background at full resolution without modifying or compressing the original."""
     started = time.perf_counter()
+    debug_path = Path(debug_dir) if debug_dir is not None else None
 
     # Load original image without re-compressing or downscaling output; respect EXIF orientation
     original = Image.open(BytesIO(raw_bytes))
@@ -1237,6 +1276,11 @@ def process_background_removal(
         assert last_exc is not None
         raise last_exc
 
+    print(
+        f"[bg_remover] model={actual_model} low_ram_container={low_ram_container} "
+        f"total_ram_gb={total_ram_gb:.2f} avail_vm_gb={avail_vm_gb:.2f}"
+    )
+
     # Keep alpha and RGB in float32 [0, 1] end-to-end; never convert to uint8 until final save
     raw_mask_f32 = (
         np.array(cutout.split()[3], dtype=np.float32) / 255.0
@@ -1258,6 +1302,7 @@ def process_background_removal(
             feather=feather,
             smooth=smooth,
             shift_edge=shift_edge,
+            debug_dir=debug_path,
         )
         content_type = "image/jpeg" if export_format == "jpeg" else "image/png"
         elapsed_ms = int((time.perf_counter() - started) * 1000)
@@ -1281,23 +1326,59 @@ def process_background_removal(
         orig_rgb_full_f32, body_rgb_f32, body_alpha_f32
     )
     del body_rgb_f32, body_alpha_f32
-    full_rgb_f32, full_alpha_f32, head_box = _apply_head_matting_pass_f32(
+    full_rgb_f32, full_alpha_f32, head_box, face_box = _apply_head_matting_pass_f32(
         orig_rgb_full_f32,
         working_rgb_f32,
         raw_mask_f32,
         full_rgb_f32,
         full_alpha_f32,
     )
+    flower_protected_full = _build_flower_protected_full(
+        working_rgb_f32, raw_mask_f32, width, height
+    )
+    first_pass_head_crop = (
+        _resize_f32(raw_mask_f32, (width, height))[
+            head_box[1] : head_box[3], head_box[0] : head_box[2]
+        ]
+        if head_box is not None
+        else None
+    )
     del working_rgb_f32, raw_mask_f32
     full_alpha_f32 = _remove_post_matting_specks(
-        full_alpha_f32, orig_rgb_full_f32, head_box=head_box
+        full_alpha_f32,
+        orig_rgb_full_f32,
+        head_box=head_box,
+        flower_protected_full=flower_protected_full,
     )
+    del flower_protected_full
     full_alpha_f32 = _refine_alpha_f32(
         full_alpha_f32,
         feather=feather,
         smooth=smooth,
         shift_edge=shift_edge,
     )
+
+    # Run background-subtraction defringe LAST (after estimate_foreground_ml & any resize)
+    if head_box is not None and face_box is not None and first_pass_head_crop is not None:
+        hx0, hy0, hx1, hy1 = head_box
+        fx0, fy0, fx1, fy1 = face_box
+        defringed_fg, defringed_alpha, _, _ = _apply_head_bg_defringe(
+            full_rgb_f32[hy0:hy1, hx0:hx1],
+            full_alpha_f32[hy0:hy1, hx0:hx1],
+            orig_rgb_full_f32[hy0:hy1, hx0:hx1],
+            first_pass_head_crop,
+            (float(fx0 - hx0), float(fy0 - hy0), float(fx1 - hx0), float(fy1 - hy0)),
+            debug_dir=debug_path,
+        )
+        full_rgb_f32[hy0:hy1, hx0:hx1] = defringed_fg
+        full_alpha_f32[hy0:hy1, hx0:hx1] = defringed_alpha
+        del first_pass_head_crop
+
+    if debug_path is not None:
+        debug_path.mkdir(parents=True, exist_ok=True)
+        Image.fromarray(
+            np.clip(np.rint(full_alpha_f32 * 255.0), 0, 255).astype(np.uint8), mode="L"
+        ).save(debug_path / "debug_alpha.png")
 
     out_buffer = BytesIO()
     if export_format == "jpeg":
