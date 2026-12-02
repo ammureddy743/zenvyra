@@ -1583,6 +1583,20 @@ export function BackgroundRemoverStudio() {
                       )}
                       Touch-Up Brush
                     </button>
+                    {stageFeatures.erase_restore && !stageFeatures.click_to_edit && (
+                      <button
+                        type="button"
+                        disabled
+                        aria-disabled="true"
+                        title="Click to keep / remove — Coming soon"
+                        className="flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-zinc-500 dark:text-zinc-400 opacity-60 cursor-not-allowed"
+                      >
+                        <span>Click to keep / remove</span>
+                        <span className="rounded bg-zinc-200/80 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
+                          Coming soon
+                        </span>
+                      </button>
+                    )}
                     {!stageFeatures.erase_restore && (() => {
                       const req = findUpgradeStageForFeature("erase_restore");
                       return (
