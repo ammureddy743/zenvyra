@@ -7,7 +7,6 @@ import {
   Brush,
   CheckCircle2,
   Download,
-  Image as ImageIcon,
   ImagePlus,
   Loader2,
   Palette,
@@ -16,7 +15,6 @@ import {
   Sparkles,
   SplitSquareHorizontal,
   Trash2,
-  Wand2,
 } from "lucide-react";
 import { BeforeAfterSlider } from "./BeforeAfterSlider";
 import { BrushTouchupCanvas } from "./BrushTouchupCanvas";
@@ -123,7 +121,7 @@ const FALLBACK_STAGES: ReadonlyArray<BgStage> = [
 ];
 type ExportFormat = "png" | "jpeg";
 type StudioView = "compare" | "brush";
-type BackdropMode = "transparent" | "color" | "gradient" | "image";
+type BackdropMode = "transparent" | "color";
 type BatchStatus = "queued" | "processing" | "success" | "failed";
 interface BatchItem {
   id: string;
@@ -141,33 +139,6 @@ const COLOR_SWATCHES = [
   "#dbeafe",
   "#fce7f3",
   "#dcfce7",
-];
-
-const GRADIENT_PRESETS = [
-  {
-    id: "studio-violet",
-    label: "Studio Violet",
-    css: "linear-gradient(135deg, #4c1d95 0%, #7c3aed 50%, #06b6d4 100%)",
-    stops: ["#4c1d95", "#7c3aed", "#06b6d4"],
-  },
-  {
-    id: "sunset-warm",
-    label: "Sunset",
-    css: "linear-gradient(135deg, #f97316 0%, #ec4899 55%, #8b5cf6 100%)",
-    stops: ["#f97316", "#ec4899", "#8b5cf6"],
-  },
-  {
-    id: "ocean-mint",
-    label: "Ocean",
-    css: "linear-gradient(135deg, #0f172a 0%, #0284c7 55%, #2dd4bf 100%)",
-    stops: ["#0f172a", "#0284c7", "#2dd4bf"],
-  },
-  {
-    id: "obsidian",
-    label: "Obsidian",
-    css: "linear-gradient(135deg, #09090b 0%, #27272a 55%, #52525b 100%)",
-    stops: ["#09090b", "#27272a", "#52525b"],
-  },
 ];
 
 const SAMPLES = [
@@ -253,10 +224,10 @@ export function BackgroundRemoverStudio() {
   const { consumePendingFile } = useToolHandoff();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const batchFileInputRef = useRef<HTMLInputElement>(null);
-  const bgFileInputRef = useRef<HTMLInputElement>(null);
   const batchItemsRef = useRef<BatchItem[]>([]);
   const suggestSeqRef = useRef(0);
   const maskCacheRef = useRef<{ key: string; url: string } | null>(null);
+  const solidCacheRef = useRef<{ key: string; url: string } | null>(null);
 
   const [file, setFile] = useState<File | null>(null);
   const [originalUrl, setOriginalUrl] = useState<string | null>(null);
@@ -271,10 +242,7 @@ export function BackgroundRemoverStudio() {
 
   const [backdropMode, setBackdropMode] = useState<BackdropMode>("transparent");
   const [bgColor, setBgColor] = useState<string>("#ffffff");
-  const [gradientId, setGradientId] = useState<string>(GRADIENT_PRESETS[0].id);
-  const [bgImageUrl, setBgImageUrl] = useState<string | null>(null);
-  const [bgPrompt, setBgPrompt] = useState<string>("");
-  const [isGeneratingBg, setIsGeneratingBg] = useState<boolean>(false);
+  const [isDownloadingBg, setIsDownloadingBg] = useState<boolean>(false);
 
   const [feather, setFeather] = useState<number>(0);
   const [smooth, setSmooth] = useState<number>(0);
@@ -426,6 +394,10 @@ export function BackgroundRemoverStudio() {
       if (maskCacheRef.current) {
         URL.revokeObjectURL(maskCacheRef.current.url);
         maskCacheRef.current = null;
+      }
+      if (solidCacheRef.current) {
+        URL.revokeObjectURL(solidCacheRef.current.url);
+        solidCacheRef.current = null;
       }
       setStudioView("compare");
 
@@ -685,49 +657,65 @@ export function BackgroundRemoverStudio() {
     }
   };
 
-  const handleGenerateAiBackdrop = async () => {
-    const clean = bgPrompt.trim();
-    if (clean.length < 2) {
-      setErrorMsg("Enter a short scene description for your AI background.");
-      return;
-    }
-    if (credits <= 0) {
-      setErrorMsg("Daily free credits exhausted.");
-      return;
-    }
-    setIsGeneratingBg(true);
-    setErrorMsg(null);
-    try {
-      const formData = new FormData();
-      formData.append("prompt", clean);
-      formData.append("style", "photorealistic");
-      formData.append("width", "1024");
-      formData.append("height", "768");
-
-      const res = await fetch(`${API_BASE}/api/v1/generate-image`, {
-        method: "POST",
-        body: formData,
-      });
-      if (!res.ok) {
-        const err = await res.json().catch(() => null);
-        throw new Error(err?.detail || "AI background generation failed.");
-      }
-      const blob = await res.blob();
-      setBgImageUrl(URL.createObjectURL(blob));
-      setBackdropMode("image");
-      consumeCredit();
-    } catch (err) {
-      setErrorMsg(
-        err instanceof Error ? err.message : "Failed to generate background."
-      );
-    } finally {
-      setIsGeneratingBg(false);
-    }
-  };
-
   const handleDownload = async () => {
     if (!resultUrl || !file) return;
     const baseName = file.name.replace(/\.[^/.]+$/, "");
+
+    // Server-side full-resolution compositing for solid color JPEG
+    if (
+      backdropMode === "color" &&
+      exportFormat === "jpeg" &&
+      shadowPreset === "none" &&
+      outlinePx === 0
+    ) {
+      const solidKey = `${file.name}-${file.size}-${file.lastModified}-${tier}-${feather}-${smooth}-${shiftEdge}-${bgColor}`;
+      if (solidCacheRef.current?.key === solidKey) {
+        const a = document.createElement("a");
+        a.href = solidCacheRef.current.url;
+        a.download = `${baseName}-zenvyra.jpg`;
+        a.click();
+        return;
+      }
+      setIsDownloadingBg(true);
+      setErrorMsg(null);
+      try {
+        const uploadFile = await prepareUploadImage(file);
+        const formData = new FormData();
+        formData.append("file", uploadFile);
+        formData.append("tier", tier);
+        formData.append("export_format", "jpeg");
+        formData.append("bg_color", bgColor);
+        formData.append("feather", String(feather));
+        formData.append("smooth", String(smooth));
+        formData.append("shift_edge", String(shiftEdge));
+
+        const response = await fetchWithBackendWakeup("/api/v1/remove-background", {
+          method: "POST",
+          body: formData,
+        });
+        if (!response.ok) {
+          const errJson = await response.json().catch(() => null);
+          throw new Error(errJson?.detail || "Could not export solid background JPEG.");
+        }
+        const blob = await response.blob();
+        const url = URL.createObjectURL(blob);
+        if (solidCacheRef.current) {
+          URL.revokeObjectURL(solidCacheRef.current.url);
+        }
+        solidCacheRef.current = { key: solidKey, url };
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `${baseName}-zenvyra.jpg`;
+        a.click();
+      } catch (err) {
+        setErrorMsg(
+          err instanceof Error ? err.message : "Could not export solid background JPEG."
+        );
+      } finally {
+        setIsDownloadingBg(false);
+      }
+      return;
+    }
 
     if (
       exportFormat === "png" &&
@@ -755,38 +743,6 @@ export function BackgroundRemoverStudio() {
       if (backdropMode === "color" || (backdropMode === "transparent" && exportFormat === "jpeg")) {
         ctx.fillStyle = bgColor;
         ctx.fillRect(0, 0, canvas.width, canvas.height);
-      } else if (backdropMode === "gradient") {
-        const preset =
-          GRADIENT_PRESETS.find((g) => g.id === gradientId) || GRADIENT_PRESETS[0];
-        const grad = ctx.createLinearGradient(0, 0, canvas.width, canvas.height);
-        grad.addColorStop(0, preset.stops[0]);
-        grad.addColorStop(0.55, preset.stops[1]);
-        grad.addColorStop(1, preset.stops[2]);
-        ctx.fillStyle = grad;
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
-      } else if (backdropMode === "image" && bgImageUrl) {
-        const bgImg = new Image();
-        bgImg.crossOrigin = "anonymous";
-        await new Promise<void>((resolve) => {
-          bgImg.onload = () => resolve();
-          bgImg.onerror = () => resolve();
-          bgImg.src = bgImageUrl;
-        });
-        if (bgImg.naturalWidth > 0) {
-          const scale = Math.max(
-            canvas.width / bgImg.naturalWidth,
-            canvas.height / bgImg.naturalHeight
-          );
-          const drawW = bgImg.naturalWidth * scale;
-          const drawH = bgImg.naturalHeight * scale;
-          ctx.drawImage(
-            bgImg,
-            (canvas.width - drawW) / 2,
-            (canvas.height - drawH) / 2,
-            drawW,
-            drawH
-          );
-        }
       }
 
       const scaleUnit = Math.max(1, Math.max(canvas.width, canvas.height) / 1000);
@@ -938,6 +894,10 @@ export function BackgroundRemoverStudio() {
       URL.revokeObjectURL(maskCacheRef.current.url);
       maskCacheRef.current = null;
     }
+    if (solidCacheRef.current) {
+      URL.revokeObjectURL(solidCacheRef.current.url);
+      solidCacheRef.current = null;
+    }
     setFeather(0);
     setSmooth(0);
     setShiftEdge(0);
@@ -963,10 +923,6 @@ export function BackgroundRemoverStudio() {
   const activeAfterFilter = previewFilterParts.length
     ? previewFilterParts.join(" ")
     : undefined;
-
-  const activeGradient =
-    GRADIENT_PRESETS.find((g) => g.id === gradientId)?.css ||
-    GRADIENT_PRESETS[0].css;
 
   if (batchMode) {
     const queuedItems = batchItems.filter((item) => item.status === "queued");
@@ -1248,12 +1204,6 @@ export function BackgroundRemoverStudio() {
                     beforeSrc={originalUrl}
                     afterSrc={resultUrl}
                     previewBgColor={backdropMode === "color" ? bgColor : null}
-                    previewBgGradient={
-                      backdropMode === "gradient" ? activeGradient : null
-                    }
-                    previewBgImage={
-                      backdropMode === "image" ? bgImageUrl : null
-                    }
                     afterFilter={activeAfterFilter}
                   />
                 ) : (
@@ -1289,36 +1239,52 @@ export function BackgroundRemoverStudio() {
           {/* Right: Controls Sidebar */}
           <div className="lg:col-span-4 space-y-5">
             <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-5 space-y-5">
-              {/* Backdrop Swapper (Picsart-style) */}
+              {/* Background control */}
               {resultUrl && (
                 <div className="space-y-3 border-b border-zinc-200 dark:border-zinc-800 pb-5">
                   <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
                     <Palette className="h-3.5 w-3.5" />
-                    Background Backdrop
+                    Background
                   </div>
 
-                  <div className="grid grid-cols-4 gap-1 rounded-xl bg-zinc-100 dark:bg-zinc-950 p-1 text-[11px] font-semibold">
-                    {(
-                      [
-                        { id: "transparent", label: "None" },
-                        { id: "color", label: "Color" },
-                        { id: "gradient", label: "Gradient" },
-                        { id: "image", label: "Photo/AI" },
-                      ] as const
-                    ).map((tab) => (
-                      <button
-                        key={tab.id}
-                        type="button"
-                        onClick={() => setBackdropMode(tab.id)}
-                        className={`rounded-lg py-1.5 transition-colors ${
-                          backdropMode === tab.id
-                            ? "bg-white dark:bg-zinc-800 text-zinc-900 dark:text-white shadow-sm"
-                            : "text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200"
-                        }`}
-                      >
-                        {tab.label}
-                      </button>
-                    ))}
+                  <div className="grid grid-cols-3 gap-1 rounded-xl bg-zinc-100 dark:bg-zinc-950 p-1 text-[11px] font-semibold">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBackdropMode("transparent");
+                        setExportFormat("png");
+                      }}
+                      className={`rounded-lg py-1.5 transition-colors ${
+                        backdropMode === "transparent"
+                          ? "bg-white dark:bg-zinc-800 text-zinc-900 dark:text-white shadow-sm"
+                          : "text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200"
+                      }`}
+                    >
+                      Transparent
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBackdropMode("color");
+                        setExportFormat("jpeg");
+                      }}
+                      className={`rounded-lg py-1.5 transition-colors ${
+                        backdropMode === "color"
+                          ? "bg-white dark:bg-zinc-800 text-zinc-900 dark:text-white shadow-sm"
+                          : "text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200"
+                      }`}
+                    >
+                      Solid colour
+                    </button>
+                    <button
+                      type="button"
+                      disabled
+                      title="Image background upload coming soon"
+                      className="rounded-lg py-1.5 text-zinc-400 opacity-60 cursor-not-allowed flex flex-col items-center justify-center leading-tight"
+                    >
+                      <span>Image</span>
+                      <span className="text-[9px] font-normal">coming soon</span>
+                    </button>
                   </div>
 
                   {backdropMode === "color" && (
@@ -1341,78 +1307,9 @@ export function BackgroundRemoverStudio() {
                         type="color"
                         value={bgColor}
                         onChange={(e) => setBgColor(e.target.value)}
-                        title="Custom color"
+                        title="Custom colour"
                         className="h-7 w-9 cursor-pointer rounded border border-zinc-300 dark:border-zinc-700 bg-transparent"
                       />
-                    </div>
-                  )}
-
-                  {backdropMode === "gradient" && (
-                    <div className="grid grid-cols-2 gap-2">
-                      {GRADIENT_PRESETS.map((g) => (
-                        <button
-                          key={g.id}
-                          type="button"
-                          onClick={() => setGradientId(g.id)}
-                          className={`flex items-center gap-2 rounded-xl border p-2 text-xs font-medium transition-all ${
-                            gradientId === g.id
-                              ? "border-violet-500 bg-violet-50/50 dark:bg-violet-950/30"
-                              : "border-zinc-200 dark:border-zinc-800"
-                          }`}
-                        >
-                          <span
-                            className="h-5 w-5 shrink-0 rounded-full"
-                            style={{ backgroundImage: g.css }}
-                          />
-                          <span className="truncate">{g.label}</span>
-                        </button>
-                      ))}
-                    </div>
-                  )}
-
-                  {backdropMode === "image" && (
-                    <div className="space-y-2.5">
-                      <input
-                        ref={bgFileInputRef}
-                        type="file"
-                        accept="image/jpeg,image/png,image/webp"
-                        className="hidden"
-                        onChange={(e) => {
-                          const f = e.target.files?.[0];
-                          if (f) setBgImageUrl(URL.createObjectURL(f));
-                        }}
-                      />
-                      <button
-                        type="button"
-                        onClick={() => bgFileInputRef.current?.click()}
-                        className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-zinc-200 dark:border-zinc-800 py-2 text-xs font-medium hover:bg-zinc-100 dark:hover:bg-zinc-800"
-                      >
-                        <ImageIcon className="h-3.5 w-3.5" />
-                        Upload Custom Background
-                      </button>
-
-                      <div className="flex gap-1.5">
-                        <input
-                          type="text"
-                          value={bgPrompt}
-                          onChange={(e) => setBgPrompt(e.target.value)}
-                          placeholder="Or AI scene (e.g. marble table)"
-                          className="min-w-0 flex-1 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-transparent px-2.5 py-1.5 text-xs outline-none focus:border-violet-500"
-                        />
-                        <button
-                          type="button"
-                          onClick={handleGenerateAiBackdrop}
-                          disabled={isGeneratingBg}
-                          className="inline-flex shrink-0 items-center gap-1 rounded-xl bg-violet-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-50"
-                        >
-                          {isGeneratingBg ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          ) : (
-                            <Wand2 className="h-3.5 w-3.5" />
-                          )}
-                          AI
-                        </button>
-                      </div>
                     </div>
                   )}
                 </div>
@@ -1662,12 +1559,22 @@ export function BackgroundRemoverStudio() {
                     <button
                       type="button"
                       onClick={handleDownload}
-                      className="w-full flex items-center justify-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition-colors"
+                      disabled={isDownloadingBg}
+                      className="w-full flex items-center justify-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition-colors disabled:opacity-50"
                     >
-                      <Download className="h-4 w-4" />
-                      {exportFormat === "png" && backdropMode === "transparent"
-                        ? "Download Transparent PNG"
-                        : `Download ${exportFormat.toUpperCase()}`}
+                      {isDownloadingBg ? (
+                        <>
+                          <Loader2 className="h-4 w-4 animate-spin" />
+                          Compositing JPEG...
+                        </>
+                      ) : (
+                        <>
+                          <Download className="h-4 w-4" />
+                          {exportFormat === "png" && backdropMode === "transparent"
+                            ? "Download Transparent PNG"
+                            : `Download ${exportFormat.toUpperCase()}`}
+                        </>
+                      )}
                     </button>
 
                     <button

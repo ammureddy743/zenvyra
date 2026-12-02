@@ -249,3 +249,24 @@ def test_mask_export_returns_grayscale_png_full_size(monkeypatch: pytest.MonkeyP
     assert api_mask.format == "PNG"
     assert api_mask.mode == "L"
     assert api_mask.size == (240, 180)
+
+
+def test_solid_color_jpeg_server_side_composite(monkeypatch: pytest.MonkeyPatch) -> None:
+    raw_bytes, subject = _make_synthetic_png(200, 150)
+    _install_fake_segment(monkeypatch, subject)
+    monkeypatch.setattr(bg_engines, "available_ram_gb", lambda: 8.0)
+
+    client = TestClient(app)
+    resp = client.post(
+        "/api/v1/remove-background",
+        files={"file": ("photo.png", raw_bytes, "image/png")},
+        data={"tier": "pro", "export_format": "jpeg", "bg_color": "#112233"},
+    )
+    assert resp.status_code == 200
+    assert resp.headers["content-type"] == "image/jpeg"
+    out_img = Image.open(io.BytesIO(resp.content))
+    assert out_img.format == "JPEG"
+    assert out_img.mode == "RGB"
+    assert out_img.size == (200, 150)
+    corner = np.asarray(out_img)[0, 0]
+    assert np.allclose(corner, [17, 34, 51], atol=4)
