@@ -27,6 +27,7 @@ from .common import (
     upsample_rgb_strip,
 )
 from .engines import ENGINES, EngineUnavailable
+from .stages import STAGE_BY_ID, STAGES, normalize_format
 
 Tier = Literal["quick", "balanced", "portrait", "pro", "ultra"]
 ExportFormat = Literal["png", "jpeg", "mask"]
@@ -73,12 +74,16 @@ def _parse_hex(c: str) -> tuple[int, int, int]:
         return 255, 255, 255
 
 
-def _max_output_side(ram_gb: float) -> int:
-    try:
-        env_cap = max(64, int(os.getenv("BG_MAX_OUTPUT_SIDE", "6000")))
-    except ValueError:
-        env_cap = 6000
-    return min(env_cap, 3600) if ram_gb < 3.0 else env_cap
+def _max_output_side(ram_gb: float, stage_max_px: int = 6000) -> int:
+    raw_env = os.getenv("BG_MAX_OUTPUT_SIDE")
+    if raw_env is not None:
+        try:
+            cap = min(stage_max_px, max(64, int(raw_env)))
+        except ValueError:
+            cap = stage_max_px
+    else:
+        cap = stage_max_px
+    return min(cap, 3600) if ram_gb < 3.0 else cap
 
 
 def _composite_strips_u8(
@@ -140,13 +145,20 @@ def process_background_removal(
     if tier not in ENGINES:
         raise ValueError(f"unknown tier {tier!r}; use one of {list(ENGINES)}")
 
+    stage_features = STAGE_BY_ID[tier]["features"]
+    stage_max_px = int(stage_features["max_output_px"])
+    if not stage_features["edge_sliders"]:
+        feather = 0.0
+        smooth = 0.0
+        shift_edge = 0
+
     img = ImageOps.exif_transpose(Image.open(BytesIO(raw_bytes))).convert("RGB")
     warning = None
     used = tier
     with _LOCK:
         try:
             ram = available_ram_gb()
-            max_out = _max_output_side(ram)
+            max_out = _max_output_side(ram, stage_max_px=stage_max_px)
             if max(img.size) > max_out:
                 img.thumbnail((max_out, max_out), Image.Resampling.LANCZOS)
             width, height = img.size

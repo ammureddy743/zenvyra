@@ -6,8 +6,18 @@ from fastapi.concurrency import run_in_threadpool
 from PIL import UnidentifiedImageError
 
 from bg_engines import Tier, UI_TO_TIER, process_background_removal
+from bg_engines.stages import (
+    STAGE_BY_ID,
+    lowest_stage_for_feature,
+    lowest_stage_for_format,
+    normalize_format,
+)
 from app.config import get_settings
-from app.routers.deps import image_response_headers, read_and_validate_image
+from app.routers.deps import (
+    image_response_headers,
+    read_and_validate_bg_image,
+    read_and_validate_image,
+)
 from app.services.object_remover import process_object_removal
 from app.services.passport_maker import PassportPreset, process_passport_photo
 from app.services.photo_restorer import process_photo_restoration
@@ -59,21 +69,62 @@ async def remove_background(
     file: UploadFile = File(...),
     tier: str | None = Form(None),
     model: str | None = Form(None),
-    export_format: Literal["png", "jpeg", "mask"] = Form("png"),
+    export_format: str = Form("png"),
     bg_color: str = Form("#ffffff"),
     feather: float = Form(0.0),
     smooth: float = Form(0.0),
     shift_edge: int = Form(0),
+    hair_detail: int | None = Form(None),
+    drop_shadow: bool = Form(False),
+    ecommerce: bool = Form(False),
+    batch_size: int = Form(1),
 ):
     resolved_tier = _resolve_tier(tier, model)
-    raw_bytes = await read_and_validate_image(file)
+    stage = STAGE_BY_ID[resolved_tier]
+    features = stage["features"]
+    norm_fmt = normalize_format(export_format)
+
+    if norm_fmt == "mask":
+        if not features["mask_export"]:
+            need = lowest_stage_for_feature("mask_export", resolved_tier)
+            raise HTTPException(status_code=400, detail=f"Feature Mask export needs {need}.")
+    elif norm_fmt not in features["formats"]:
+        need = lowest_stage_for_format(norm_fmt, resolved_tier)
+        raise HTTPException(
+            status_code=400,
+            detail=f"Feature {norm_fmt.upper()} export needs {need}.",
+        )
+
+    if not features["edge_sliders"]:
+        feather = 0.0
+        smooth = 0.0
+        shift_edge = 0
+    if hair_detail is not None and not features["hair_detail"]:
+        need = lowest_stage_for_feature("hair_detail", resolved_tier)
+        raise HTTPException(status_code=400, detail=f"Feature Hair detail needs {need}.")
+    if drop_shadow and not features["drop_shadow"]:
+        need = lowest_stage_for_feature("drop_shadow", resolved_tier)
+        raise HTTPException(status_code=400, detail=f"Feature Drop shadow needs {need}.")
+    if ecommerce and not features["ecommerce_preset"]:
+        need = lowest_stage_for_feature("ecommerce_preset", resolved_tier)
+        raise HTTPException(status_code=400, detail=f"Feature E-commerce preset needs {need}.")
+    if batch_size > int(features["batch_max"]):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Batch size {batch_size} exceeds limit ({features['batch_max']}) for {stage['name']}.",
+        )
+
+    raw_bytes = await read_and_validate_bg_image(file)
+    engine_fmt: Literal["png", "jpeg", "mask"] = (
+        "mask" if norm_fmt == "mask" else ("jpeg" if norm_fmt == "jpg" else "png")
+    )
 
     try:
         result = await run_in_threadpool(
             process_background_removal,
             raw_bytes=raw_bytes,
             tier=resolved_tier,
-            export_format=export_format,
+            export_format=engine_fmt,
             bg_color=bg_color,
             feather=max(0.0, min(feather, 20.0)),
             smooth=max(0.0, min(smooth, 10.0)),

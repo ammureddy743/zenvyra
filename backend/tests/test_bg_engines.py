@@ -143,18 +143,23 @@ def test_api_low_ram_512mb_falls_back_cleanly(monkeypatch: pytest.MonkeyPatch) -
 
 @pytest.mark.parametrize("tier", TIERS)
 def test_full_resolution_3000x2000_output_each_tier(monkeypatch: pytest.MonkeyPatch, tier: Tier) -> None:
+    from bg_engines.stages import STAGE_BY_ID
+
     raw_bytes, subject = _make_synthetic_png(3000, 2000)
     _install_fake_segment(monkeypatch, subject)
     monkeypatch.setattr(bg_engines, "available_ram_gb", lambda: 8.0)
 
     result = process_background_removal(raw_bytes, tier=tier)
+    max_px = int(STAGE_BY_ID[tier]["features"]["max_output_px"])
+    expected_w = min(3000, max_px)
+    expected_h = round(2000 * expected_w / 3000)
     assert result.content_type == "image/png"
-    assert (result.width, result.height) == (3000, 2000)
+    assert (result.width, result.height) == (expected_w, expected_h)
 
     out_img = Image.open(io.BytesIO(result.image_bytes))
     assert out_img.format == "PNG"
     assert out_img.mode == "RGBA"
-    assert out_img.size == (3000, 2000)
+    assert out_img.size == (expected_w, expected_h)
 
 
 def test_get_bg_stages_endpoint() -> None:
@@ -270,3 +275,66 @@ def test_solid_color_jpeg_server_side_composite(monkeypatch: pytest.MonkeyPatch)
     assert out_img.size == (200, 150)
     corner = np.asarray(out_img)[0, 0]
     assert np.allclose(corner, [17, 34, 51], atol=4)
+
+
+def test_stage_feature_enforcement_returns_400(monkeypatch: pytest.MonkeyPatch) -> None:
+    raw_bytes, subject = _make_synthetic_png(160, 120)
+    _install_fake_segment(monkeypatch, subject)
+    client = TestClient(app)
+
+    # Proof (quick) rejects mask export, jpg format, and edge sliders
+    r_mask = client.post(
+        "/api/v1/remove-background",
+        files={"file": ("p.png", raw_bytes, "image/png")},
+        data={"tier": "quick", "export_format": "mask"},
+    )
+    assert r_mask.status_code == 400
+    assert "Standard" in r_mask.json()["detail"]
+
+    r_jpg = client.post(
+        "/api/v1/remove-background",
+        files={"file": ("p.png", raw_bytes, "image/png")},
+        data={"tier": "quick", "export_format": "jpg"},
+    )
+    assert r_jpg.status_code == 400
+    assert "Standard" in r_jpg.json()["detail"]
+
+    r_edge = client.post(
+        "/api/v1/remove-background",
+        files={"file": ("p.png", raw_bytes, "image/png")},
+        data={"tier": "quick", "feather": "3"},
+    )
+    assert r_edge.status_code == 200  # edge sliders safely ignored when locked on Proof
+
+    # Portrait rejects drop_shadow and ecommerce; suggests Studio
+    r_shadow = client.post(
+        "/api/v1/remove-background",
+        files={"file": ("p.png", raw_bytes, "image/png")},
+        data={"tier": "portrait", "drop_shadow": "true"},
+    )
+    assert r_shadow.status_code == 400
+    assert "Studio" in r_shadow.json()["detail"]
+
+    r_ecom = client.post(
+        "/api/v1/remove-background",
+        files={"file": ("p.png", raw_bytes, "image/png")},
+        data={"tier": "portrait", "ecommerce": "true"},
+    )
+    assert r_ecom.status_code == 400
+    assert "Studio" in r_ecom.json()["detail"]
+
+    # Standard (balanced) rejects hair_detail -> Portrait, and batch > 50
+    r_hair = client.post(
+        "/api/v1/remove-background",
+        files={"file": ("p.png", raw_bytes, "image/png")},
+        data={"tier": "balanced", "hair_detail": "80"},
+    )
+    assert r_hair.status_code == 400
+    assert "Portrait" in r_hair.json()["detail"]
+
+    r_batch = client.post(
+        "/api/v1/remove-background",
+        files={"file": ("p.png", raw_bytes, "image/png")},
+        data={"tier": "pro", "batch_size": "30"},
+    )
+    assert r_batch.status_code == 400
