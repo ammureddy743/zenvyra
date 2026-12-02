@@ -1042,10 +1042,10 @@ def process_background_removal(
     effective_start = model_name
     if low_ram_container:
         effective_start = "u2netp"
-        if model_name != "u2netp":
+        if model_name.startswith("birefnet") and not quality_warning:
             quality_warning = (
-                f"Cloud server has {total_ram_gb:.1f} GB RAM; automatically used Fast Low-Memory mode (u2netp) "
-                f"instead of {model_name} to prevent out-of-memory crashes."
+                f"{model_name} needs 8 GB+ RAM (server has {total_ram_gb:.1f} GB); "
+                "automatically used Fast Mode instead."
             )
     elif model_name.startswith("birefnet") and (total_ram_gb < 7.5 or avail_vm_gb < 2.5):
         effective_start = "isnet-general-use"
@@ -1076,7 +1076,7 @@ def process_background_removal(
 
             cutout = _run_rembg_cutout(working_img, candidate)
             actual_model = candidate
-            if candidate != model_name and not quality_warning:
+            if candidate != model_name and not quality_warning and not low_ram_container:
                 quality_warning = (
                     f"Not enough free RAM for {model_name}; automatically used {candidate} instead."
                 )

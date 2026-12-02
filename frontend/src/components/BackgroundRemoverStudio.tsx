@@ -783,7 +783,12 @@ export function BackgroundRemoverStudio() {
         <div className="mb-5 flex items-start gap-3 rounded-xl border border-amber-300/80 dark:border-amber-800/80 bg-amber-50 dark:bg-amber-950/30 p-3.5 text-sm text-amber-900 dark:text-amber-200">
           <AlertTriangle className="h-5 w-5 shrink-0 text-amber-500 mt-0.5" />
           <div>
-            <p className="font-semibold">Low-Quality Input Warning</p>
+            <p className="font-semibold">
+              {qualityWarning.toLowerCase().includes("ram") ||
+              qualityWarning.toLowerCase().includes("mode")
+                ? "Processing Info"
+                : "Low-Quality Input Warning"}
+            </p>
             <p className="text-xs mt-0.5 opacity-90">{qualityWarning}</p>
           </div>
         </div>
