@@ -250,6 +250,23 @@ interface SavedBgPreset {
 
 const PRESETS_STORAGE_KEY = "zenvyra_bg_presets";
 
+type PhotoTypeId =
+  | "wedding"
+  | "ecommerce"
+  | "jewellery"
+  | "pets"
+  | "group"
+  | "proof";
+
+const PHOTO_TYPE_PRESETS: ReadonlyArray<{ id: PhotoTypeId; label: string }> = [
+  { id: "wedding", label: "Wedding / Portrait" },
+  { id: "ecommerce", label: "Product / E-commerce" },
+  { id: "jewellery", label: "Jewellery / Saree" },
+  { id: "pets", label: "Pets / Fur" },
+  { id: "group", label: "Group photo" },
+  { id: "proof", label: "Proof / Culling" },
+];
+
 const COLOR_SWATCHES = [
   "#ffffff",
   "#f4f4f5",
@@ -354,6 +371,7 @@ export function BackgroundRemoverStudio() {
 
   const [stages, setStages] = useState<ReadonlyArray<BgStage>>(FALLBACK_STAGES);
   const [tier, setTier] = useState<BgTier>("pro");
+  const [photoType, setPhotoType] = useState<PhotoTypeId | "">("");
   const [suggestedNote, setSuggestedNote] = useState<string | null>(null);
   const [tierUsed, setTierUsed] = useState<string | null>(null);
   const [exportFormat, setExportFormat] = useState<ExportFormat>("png");
@@ -1185,6 +1203,41 @@ export function BackgroundRemoverStudio() {
     setStudioView("compare");
   };
 
+  const applyPhotoTypePreset = (id: PhotoTypeId) => {
+    setPhotoType(id);
+    if (id === "wedding") {
+      setTier("portrait");
+      setHairDetail(80);
+      setKeepIcc(true);
+    } else if (id === "ecommerce") {
+      setTier("pro");
+      setEcommerceEnabled(true);
+      setEcommerceBg("#ffffff");
+      setEcommerceSize(2000);
+      setEcommercePadding(8);
+      setDropShadowEnabled(true);
+      setShadowOpacity(25);
+      setShadowBlur(30);
+      setShadowOffsetY(12);
+      setBackdropMode("color");
+      setBgColor("#ffffff");
+    } else if (id === "jewellery") {
+      setTier("pro");
+      setFeather(0);
+      setShiftEdge(0);
+      setHairDetail(50);
+    } else if (id === "pets") {
+      setTier("pro");
+      setHairDetail(80);
+    } else if (id === "group") {
+      setTier("pro");
+      setBatchMode(false);
+    } else if (id === "proof") {
+      setTier("quick");
+      setExportFormat("png");
+    }
+  };
+
   const handleSavePreset = () => {
     const clean = presetNameInput.trim() || `${activeStage.name} Preset`;
     const nextPreset: SavedBgPreset = {
@@ -1673,8 +1726,31 @@ export function BackgroundRemoverStudio() {
                 </div>
               )}
 
-              {/* Stage Selection */}
+              {/* Photo Type Presets */}
               <div>
+                <label className="block text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400 mb-2">
+                  Photo type
+                </label>
+                <div className="grid grid-cols-2 gap-1.5 text-xs">
+                  {PHOTO_TYPE_PRESETS.map((preset) => (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() => applyPhotoTypePreset(preset.id)}
+                      className={`rounded-lg border px-2.5 py-2 text-left font-medium transition-colors ${
+                        photoType === preset.id
+                          ? "border-violet-500 bg-violet-50/70 text-violet-700 dark:bg-violet-950/30 dark:text-violet-300"
+                          : "border-zinc-200 dark:border-zinc-800 hover:border-zinc-300 dark:hover:border-zinc-700"
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Stage Selection */}
+              <div className="border-t border-zinc-200 dark:border-zinc-800 pt-4">
                 <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
                   <label className="block text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
                     Cutout Stage
