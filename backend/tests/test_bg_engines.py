@@ -38,7 +38,11 @@ def _install_fake_segment(monkeypatch: pytest.MonkeyPatch, subject: np.ndarray) 
             "birefnet-general",
             "u2netp",
         }
-        return soft_mask.copy()
+        w, h = img.size
+        if (h, w) == subject.shape:
+            return soft_mask.copy()
+        resized = Image.fromarray(soft_mask, mode="F").resize((w, h), Image.Resampling.BILINEAR)
+        return np.clip(np.asarray(resized, dtype=np.float32), 0.0, 1.0)
 
     monkeypatch.setattr(models, "segment", fake_segment)
 
@@ -135,3 +139,19 @@ def test_api_low_ram_512mb_falls_back_cleanly(monkeypatch: pytest.MonkeyPatch) -
     assert resp.headers["X-Tier-Used"] == "quick"
     assert resp.headers["X-Model-Used"] == "u2netp"
     assert "pro" in resp.headers.get("X-Quality-Warning", "").lower()
+
+
+@pytest.mark.parametrize("tier", TIERS)
+def test_full_resolution_3000x2000_output_each_tier(monkeypatch: pytest.MonkeyPatch, tier: Tier) -> None:
+    raw_bytes, subject = _make_synthetic_png(3000, 2000)
+    _install_fake_segment(monkeypatch, subject)
+    monkeypatch.setattr(bg_engines, "available_ram_gb", lambda: 8.0)
+
+    result = process_background_removal(raw_bytes, tier=tier)
+    assert result.content_type == "image/png"
+    assert (result.width, result.height) == (3000, 2000)
+
+    out_img = Image.open(io.BytesIO(result.image_bytes))
+    assert out_img.format == "PNG"
+    assert out_img.mode == "RGBA"
+    assert out_img.size == (3000, 2000)

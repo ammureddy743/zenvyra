@@ -307,3 +307,74 @@ def finalize_edges(alpha: np.ndarray, feather: float, smooth: float, shift_edge:
     if feather > 0:
         out = ndi.gaussian_filter(out, min(float(feather), 20.0) * 0.5)
     return np.clip(out, 0, 1).astype(np.float32)
+
+
+def _guided_filter_gray(guide: np.ndarray, src: np.ndarray, radius: int, eps: float) -> np.ndarray:
+    """Fast box-filter guided filter on float32 2D arrays."""
+    k = 2 * radius + 1
+    mean_i = ndi.uniform_filter(guide, size=k, mode="nearest")
+    mean_p = ndi.uniform_filter(src, size=k, mode="nearest")
+    corr_ii = ndi.uniform_filter(guide * guide, size=k, mode="nearest")
+    corr_ip = ndi.uniform_filter(guide * src, size=k, mode="nearest")
+    var_i = np.maximum(corr_ii - mean_i * mean_i, 0.0)
+    cov_ip = corr_ip - mean_i * mean_p
+    a = cov_ip / (var_i + eps)
+    b = mean_p - a * mean_i
+    mean_a = ndi.uniform_filter(a, size=k, mode="nearest")
+    mean_b = ndi.uniform_filter(b, size=k, mode="nearest")
+    return mean_a * guide + mean_b
+
+
+def refine_alpha_guided_strips(
+    orig_u8: np.ndarray,
+    alpha_full: np.ndarray,
+    radius: int = 4,
+    eps: float = 1.5e-4,
+    strip_rows: int = 1024,
+) -> np.ndarray:
+    """Refine upsampled float32 alpha in horizontal strips using full-res luminance as guide."""
+    height, _ = alpha_full.shape
+    r = max(3, min(8, int(radius)))
+    pad = r * 2
+    out = alpha_full.copy()
+    for y0 in range(0, height, strip_rows):
+        y1 = min(height, y0 + strip_rows)
+        sy0 = max(0, y0 - pad)
+        sy1 = min(height, y1 + pad)
+        strip_u8 = orig_u8[sy0:sy1]
+        guide = (
+            0.299 * strip_u8[:, :, 0].astype(np.float32)
+            + 0.587 * strip_u8[:, :, 1].astype(np.float32)
+            + 0.114 * strip_u8[:, :, 2].astype(np.float32)
+        ) / 255.0
+        q = _guided_filter_gray(guide, alpha_full[sy0:sy1], radius=r, eps=eps)
+        off = y0 - sy0
+        q_inner = q[off : off + (y1 - y0)]
+        a_inner = alpha_full[y0:y1]
+        edge = (a_inner > 0.02) & (a_inner < 0.97)
+        out[y0:y1] = np.where(edge, np.clip(q_inner, 0.0, 1.0), a_inner)
+    return out
+
+
+def upsample_rgb_strip(clean_rgb: np.ndarray, out_width: int, out_height: int, y0: int, y1: int) -> np.ndarray:
+    """Bicubic-upsample working-res float32 RGB for rows [y0:y1] without full-res float32 allocation."""
+    h_w, w_w, _ = clean_rgb.shape
+    sh = y1 - y0
+    if h_w == out_height and w_w == out_width:
+        return clean_rgb[y0:y1]
+    wy0 = y0 * h_w / float(out_height)
+    wy1 = y1 * h_w / float(out_height)
+    chans = [
+        np.clip(
+            np.asarray(
+                Image.fromarray(clean_rgb[:, :, c].astype(np.float32), mode="F").resize(
+                    (out_width, sh), Image.Resampling.BICUBIC, box=(0.0, wy0, float(w_w), wy1)
+                ),
+                dtype=np.float32,
+            ),
+            0.0,
+            1.0,
+        )
+        for c in range(3)
+    ]
+    return np.stack(chans, axis=2)

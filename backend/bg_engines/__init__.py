@@ -8,6 +8,7 @@ Tiers: quick | balanced | portrait | pro | ultra
 """
 from __future__ import annotations
 
+import os
 import threading
 import time
 from dataclasses import dataclass
@@ -17,13 +18,27 @@ from typing import Literal
 import numpy as np
 from PIL import Image, ImageOps
 
-from .common import available_ram_gb, finalize_edges, free_memory
+from .common import (
+    available_ram_gb,
+    finalize_edges,
+    free_memory,
+    refine_alpha_guided_strips,
+    resize_f32,
+    upsample_rgb_strip,
+)
 from .engines import ENGINES, EngineUnavailable
 
 Tier = Literal["quick", "balanced", "portrait", "pro", "ultra"]
 ExportFormat = Literal["png", "jpeg"]
 
-MAX_SIDE = 2400                      # cap input size: protects server memory
+STRIP_ROWS = 1024
+TIER_WORK_SIDE: dict[str, int] = {
+    "quick": 1600,
+    "balanced": 1800,
+    "portrait": 2000,
+    "pro": 2400,
+    "ultra": 3000,
+}
 _LOCK = threading.Semaphore(1)       # one request at a time on small servers
 
 # Map your existing UI option labels / old model ids to tiers
@@ -58,6 +73,59 @@ def _parse_hex(c: str) -> tuple[int, int, int]:
         return 255, 255, 255
 
 
+def _max_output_side(ram_gb: float) -> int:
+    try:
+        env_cap = max(64, int(os.getenv("BG_MAX_OUTPUT_SIDE", "6000")))
+    except ValueError:
+        env_cap = 6000
+    return min(env_cap, 3600) if ram_gb < 3.0 else env_cap
+
+
+def _composite_strips_u8(
+    img_u8: np.ndarray,
+    alpha: np.ndarray,
+    clean_rgb: np.ndarray,
+    export_format: ExportFormat,
+    bg_color: str,
+) -> np.ndarray:
+    """Build final uint8 image in 1024-row strips using exact original RGB inside subject."""
+    height, width, _ = img_u8.shape
+    channels = 3 if export_format == "jpeg" else 4
+    out_u8 = np.empty((height, width, channels), dtype=np.uint8)
+    bg = np.array(_parse_hex(bg_color), dtype=np.float32) / 255.0 if export_format == "jpeg" else None
+
+    for y0 in range(0, height, STRIP_ROWS):
+        y1 = min(height, y0 + STRIP_ROWS)
+        strip_orig_u8 = img_u8[y0:y1]
+        strip_a = alpha[y0:y1]
+        edge = (strip_a > 0.01) & (strip_a < 0.97)
+
+        if edge.any():
+            clean_strip = upsample_rgb_strip(clean_rgb, width, height, y0, y1)
+            orig_f32 = strip_orig_u8.astype(np.float32) / 255.0
+            w_clean = np.where(edge, np.clip((0.97 - strip_a) / 0.12, 0.0, 1.0), 0.0).astype(np.float32)
+            strip_rgb_f32 = (1.0 - w_clean[..., None]) * orig_f32 + w_clean[..., None] * clean_strip
+        elif bg is not None:
+            strip_rgb_f32 = strip_orig_u8.astype(np.float32) / 255.0
+        else:
+            strip_rgb_f32 = None
+
+        if bg is not None and strip_rgb_f32 is not None:
+            comp = strip_rgb_f32 * strip_a[..., None] + bg[None, None, :] * (1.0 - strip_a[..., None])
+            out_u8[y0:y1] = np.clip(np.rint(comp * 255.0), 0, 255).astype(np.uint8)
+        else:
+            if strip_rgb_f32 is not None:
+                rgb_u8 = np.clip(np.rint(strip_rgb_f32 * 255.0), 0, 255).astype(np.uint8)
+            else:
+                rgb_u8 = strip_orig_u8.copy()
+            a8 = np.clip(np.rint(strip_a * 255.0), 0, 255).astype(np.uint8)
+            rgb_u8[a8 == 0] = 255
+            out_u8[y0:y1, :, :3] = rgb_u8
+            out_u8[y0:y1, :, 3] = a8
+
+    return out_u8
+
+
 def process_background_removal(
     raw_bytes: bytes,
     tier: Tier = "pro",
@@ -73,24 +141,36 @@ def process_background_removal(
         raise ValueError(f"unknown tier {tier!r}; use one of {list(ENGINES)}")
 
     img = ImageOps.exif_transpose(Image.open(BytesIO(raw_bytes))).convert("RGB")
-    if max(img.size) > MAX_SIDE:
-        img.thumbnail((MAX_SIDE, MAX_SIDE), Image.Resampling.LANCZOS)
-    width, height = img.size
-
     warning = None
     used = tier
     with _LOCK:
         try:
             ram = available_ram_gb()
+            max_out = _max_output_side(ram)
+            if max(img.size) > max_out:
+                img.thumbnail((max_out, max_out), Image.Resampling.LANCZOS)
+            width, height = img.size
+
+            work_cache: dict[int, Image.Image] = {}
             out = None
+            work_side_used = max(width, height)
             while out is None:
                 engine = ENGINES[used]
                 try:
                     engine.check_resources(ram)
-                    out = engine.run(img)
+                    target_side = min(max(width, height), TIER_WORK_SIDE[used])
+                    if target_side >= max(width, height):
+                        work_img = img
+                    else:
+                        if target_side not in work_cache:
+                            w_copy = img.copy()
+                            w_copy.thumbnail((target_side, target_side), Image.Resampling.LANCZOS)
+                            work_cache[target_side] = w_copy
+                        work_img = work_cache[target_side]
+                    work_side_used = max(work_img.size)
+                    out = engine.run(work_img)
                 except (EngineUnavailable, MemoryError) as exc:
                     if engine.fallback is None:
-                        # last resort: the lightest engine
                         if used != "quick":
                             used_prev, used = used, "quick"
                             warning = f"{used_prev} unavailable ({exc}); used quick."
@@ -98,27 +178,29 @@ def process_background_removal(
                         raise
                     warning = f"{used} unavailable ({exc}); used {engine.fallback}."
                     used = engine.fallback
-            alpha = finalize_edges(out.alpha, feather, smooth, shift_edge)
-            rgb = out.rgb
+            work_cache.clear()
+
+            img_u8 = np.asarray(img, dtype=np.uint8)
+            alpha_full = resize_f32(out.alpha, (width, height))
+            scale_ratio = max(width, height) / float(max(1, work_side_used))
+            gf_radius = max(3, min(8, round(4.0 * scale_ratio)))
+            alpha_refined = refine_alpha_guided_strips(
+                img_u8, alpha_full, radius=gf_radius, eps=1.5e-4, strip_rows=STRIP_ROWS
+            )
+            alpha = finalize_edges(alpha_refined, feather, smooth, shift_edge)
+            out_u8 = _composite_strips_u8(img_u8, alpha, out.rgb, export_format, bg_color)
         finally:
             free_memory()
 
     buf = BytesIO()
     if export_format == "jpeg":
-        bg = np.array(_parse_hex(bg_color), dtype=np.float32) / 255.0
-        comp = rgb * alpha[..., None] + bg[None, None, :] * (1 - alpha[..., None])
-        Image.fromarray(np.clip(np.rint(comp * 255), 0, 255).astype(np.uint8), "RGB").save(
-            buf, "JPEG", quality=96, subsampling=0, optimize=True
-        )
+        Image.fromarray(out_u8, "RGB").save(buf, "JPEG", quality=96, subsampling=0, optimize=True)
         ctype = "image/jpeg"
     else:
-        a8 = np.clip(np.rint(alpha * 255), 0, 255).astype(np.uint8)
-        rgb8 = np.clip(np.rint(rgb * 255), 0, 255).astype(np.uint8)
-        rgb8[a8 == 0] = 255
-        Image.fromarray(np.dstack([rgb8, a8]), "RGBA").save(buf, "PNG", compress_level=1)
+        Image.fromarray(out_u8, "RGBA").save(buf, "PNG", compress_level=1)
         ctype = "image/png"
 
     ms = int((time.perf_counter() - started) * 1000)
     log = out.log
-    print(f"[bg] tier={tier}->{used} model={out.model_used} {width}x{height} {ms}ms | " + " | ".join(log))
+    print(f"[bg] tier={tier}->{used} model={out.model_used} out={width}x{height} {ms}ms | " + " | ".join(log))
     return BgRemovalResult(buf.getvalue(), ctype, width, height, out.model_used, tier, used, warning, ms, log)
