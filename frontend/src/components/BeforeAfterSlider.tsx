@@ -11,7 +11,10 @@ interface BeforeAfterSliderProps {
   previewBgColor?: string | null;
   previewBgImage?: string | null;
   previewBgGradient?: string | null;
+  afterFilter?: string;
 }
+
+type PreviewSurface = "checker" | "black" | "white";
 
 export function BeforeAfterSlider({
   beforeSrc,
@@ -21,6 +24,7 @@ export function BeforeAfterSlider({
   previewBgColor = null,
   previewBgImage = null,
   previewBgGradient = null,
+  afterFilter,
 }: BeforeAfterSliderProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [sliderPos, setSliderPos] = useState(50);
@@ -28,6 +32,7 @@ export function BeforeAfterSlider({
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [isPanning, setIsPanning] = useState(false);
+  const [surface, setSurface] = useState<PreviewSurface>("checker");
   const panStartRef = useRef({ x: 0, y: 0, panX: 0, panY: 0 });
 
   const updateSliderFromClientX = useCallback((clientX: number) => {
@@ -82,13 +87,45 @@ export function BeforeAfterSlider({
     setPan({ x: 0, y: 0 });
   };
 
+  const hasCustomBackdrop = Boolean(
+    previewBgColor || previewBgImage || previewBgGradient
+  );
+
   return (
     <div className="space-y-3">
-      {/* Zoom Toolbar */}
+      {/* Zoom & Surface Inspection Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 px-3 py-2 text-xs">
-        <div className="flex items-center gap-1.5 text-zinc-500 dark:text-zinc-400">
+        <div className="flex flex-wrap items-center gap-2 text-zinc-500 dark:text-zinc-400">
           <span>Drag slider to compare</span>
-          {zoom > 1 && <span className="text-violet-500">• Drag image to pan</span>}
+          {zoom > 1 ? (
+            <span className="text-violet-500">• Drag to pan</span>
+          ) : (
+            <span className="hidden sm:inline text-zinc-400">• Double-click to zoom</span>
+          )}
+          {!hasCustomBackdrop && (
+            <div className="ml-1 inline-flex items-center gap-1 rounded-lg border border-zinc-200 dark:border-zinc-700 p-0.5">
+              {(
+                [
+                  { id: "checker", label: "Grid" },
+                  { id: "black", label: "Black" },
+                  { id: "white", label: "White" },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setSurface(opt.id)}
+                  className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                    surface === opt.id
+                      ? "bg-violet-600 text-white"
+                      : "text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-white"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
         <div className="flex items-center gap-1.5">
           <button
@@ -109,8 +146,8 @@ export function BeforeAfterSlider({
           </span>
           <button
             type="button"
-            onClick={() => setZoom((z) => Math.min(3, +(z + 0.5).toFixed(1)))}
-            disabled={zoom >= 3}
+            onClick={() => setZoom((z) => Math.min(4, +(z + 0.5).toFixed(1)))}
+            disabled={zoom >= 4}
             className="rounded-lg p-1.5 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40"
             title="Zoom in"
           >
@@ -135,8 +172,21 @@ export function BeforeAfterSlider({
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerUp}
+        onDoubleClick={() => {
+          if (zoom > 1) {
+            resetView();
+          } else {
+            setZoom(2);
+          }
+        }}
         className={`relative aspect-[4/3] w-full overflow-hidden rounded-2xl border border-zinc-200 dark:border-zinc-800 select-none touch-none ${
-          previewBgColor || previewBgImage || previewBgGradient ? "" : "bg-checkerboard"
+          hasCustomBackdrop
+            ? ""
+            : surface === "checker"
+            ? "bg-checkerboard"
+            : surface === "black"
+            ? "bg-black"
+            : "bg-white"
         } ${zoom > 1 ? "cursor-grab active:cursor-grabbing" : "cursor-ew-resize"}`}
         style={
           previewBgImage
@@ -166,6 +216,7 @@ export function BeforeAfterSlider({
             src={afterSrc}
             alt={afterLabel}
             draggable={false}
+            style={afterFilter ? { filter: afterFilter } : undefined}
             className="pointer-events-none absolute inset-0 h-full w-full object-contain"
           />
 

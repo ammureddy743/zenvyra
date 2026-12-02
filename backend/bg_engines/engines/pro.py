@@ -45,9 +45,9 @@ class ProEngine(Engine):
         stats = analyze(rgb, union)
         log.append(f"analysis: {stats}")
         alpha = refine_with_matting(rgb, union, work_side=self.matting_side)
-        rgb, alpha = defringe_light_bg(rgb, alpha, stats, log)
         alpha = restore_thick_regions(alpha, union, log)           # hat / white dress safety net
         alpha = safe_step("remove_specks", alpha, lambda a: remove_specks(a, 0.02), 0.10, log)
         alpha = safe_step("keep_main_subject", alpha, lambda a: keep_main_subject(a, rgb, 0.10, log), 0.35, log)
+        rgb, alpha = defringe_light_bg(rgb, alpha, stats, log)
         rgb = decontaminate(rgb, alpha)
         return EngineOutput(rgb, alpha, used, log)

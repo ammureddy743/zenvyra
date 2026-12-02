@@ -3,11 +3,11 @@ from __future__ import annotations
 
 import gc
 import os
-from typing import Callable
+from typing import Callable, cast
 
 import numpy as np
 from PIL import Image
-from scipy import ndimage as ndi
+from scipy import ndimage as ndi  # pyrefly: ignore[untyped-import]
 
 
 # ----------------------------------------------------------------------------- basics
@@ -133,41 +133,89 @@ def refine_with_matting(rgb: np.ndarray, mask: np.ndarray, work_side: int = 1400
     return resize_f32(a, (w, h))
 
 
+def _local_bg_map(rgb: np.ndarray, alpha: np.ndarray, fallback_luma: float) -> tuple[np.ndarray, np.ndarray]:
+    """Estimate smooth local background RGB and luminance from sure-background pixels."""
+    bg = alpha < 0.04
+    if int(bg.sum()) < 100:
+        bg = alpha <= np.percentile(alpha, 10)
+    if not bg.any():
+        bg_rgb = np.full_like(rgb, fallback_luma, dtype=np.float32)
+        return bg_rgb, np.full(alpha.shape, fallback_luma, dtype=np.float32)
+    s, size = small_side(alpha.shape, target=400)
+    rgb_s = resize_f32(rgb, size)
+    bg_s = resize_f32(bg.astype(np.float32), size) > 0.5
+    if not bg_s.any():
+        bg_s = resize_f32(alpha, size) <= np.percentile(alpha, 10)
+    idx = cast(np.ndarray, ndi.distance_transform_edt(~bg_s, return_distances=False, return_indices=True))
+    filled_s = rgb_s[idx[0], idx[1]]
+    sigma = max(4.0, 0.03 * min(size))
+    for c in range(3):
+        filled_s[:, :, c] = ndi.gaussian_filter(filled_s[:, :, c], sigma)
+    bg_rgb = resize_f32(filled_s, (alpha.shape[1], alpha.shape[0]))
+    return bg_rgb, luma(bg_rgb)
+
+
 # ----------------------------------------------------------------------------- colour cleanup
-def decontaminate(rgb: np.ndarray, alpha: np.ndarray, strength: float = 0.75) -> np.ndarray:
-    """Edge pixels take the colour of the nearest solid subject pixel (removes old-background spill)."""
-    solid = alpha > 0.97
-    solid = ndi.binary_erosion(solid, iterations=1) if ndi.binary_erosion(solid, iterations=1).any() else solid
+def decontaminate(rgb: np.ndarray, alpha: np.ndarray, strength: float = 0.85) -> np.ndarray:
+    """Edge pixels unmix background spill and blend toward nearest solid subject colour."""
+    solid = alpha > 0.96
+    eroded = ndi.binary_erosion(solid, iterations=1)
+    if eroded.any():
+        solid = eroded
     if not solid.any():
         return rgb
-    idx = ndi.distance_transform_edt(~solid, return_distances=False, return_indices=True)
+    idx = cast(np.ndarray, ndi.distance_transform_edt(~solid, return_distances=False, return_indices=True))
     nearest = rgb[idx[0], idx[1]]
-    band = ((alpha > 0.01) & (alpha < 0.97)).astype(np.float32)
-    w = (strength * (1.0 - alpha) * band)[..., None]
-    return (1.0 - w) * rgb + w * nearest
+    band = ((alpha > 0.01) & (alpha < 0.96) & (luma(rgb) >= 0.25)).astype(np.float32)
+    w = np.clip(strength * (1.0 - 0.5 * alpha), 0.0, 1.0) * band
+    return ((1.0 - w[..., None]) * rgb + w[..., None] * nearest).astype(np.float32)
 
 
 def defringe_light_bg(rgb: np.ndarray, alpha: np.ndarray, stats: dict, log: list[str]):
-    """Dark hair/edges over a LIGHT wall: solve alpha by difference matting. Skips itself otherwise."""
-    if not (stats["bg_luma"] > 0.55 and stats["edge_luma"] < 0.45):
+    """Dark hair/edges over a LIGHT wall: local background unmix + difference matting. Skips itself otherwise."""
+    if not (stats["bg_luma"] > 0.50 and stats["edge_luma"] < 0.55):
         log.append("defringe_light_bg: skipped (not dark-edge-on-light-bg)")
         return rgb, alpha
     lum = luma(rgb)
-    core = ndi.binary_erosion(alpha > 0.97, iterations=3) & (lum < 0.30) & (chroma(rgb) < 0.20)
-    if core.sum() < 200:
+    ch = chroma(rgb)
+    core = ndi.binary_erosion(alpha > 0.96, iterations=max(2, round(0.005 * min(alpha.shape)))) & (lum < 0.32) & (ch < 0.22)
+    if core.sum() < 120:
         log.append("defringe_light_bg: skipped (no dark core)")
         return rgb, alpha
-    idx = ndi.distance_transform_edt(~core, return_distances=False, return_indices=True)
-    hair_rgb = rgb[idx[0], idx[1]]
-    hair_lum = np.clip(luma(hair_rgb), 0.02, 0.30)
-    bg_lum = stats["bg_luma"]
-    a_diff = np.clip((bg_lum - lum) / np.maximum(bg_lum - hair_lum, 0.25), 0, 1)
-    band = (alpha > 0.03) & (alpha < 0.97)
+
+    dist, idx = cast(
+        tuple[np.ndarray, np.ndarray],
+        ndi.distance_transform_edt(~core, return_distances=True, return_indices=True),
+    )
+    hair_rgb = rgb[idx[0], idx[1]].copy()
+    # Keep target hair color genuinely dark (true hair interior, not lit scalp/border)
+    h_lum = luma(hair_rgb)
+    scale_dark = np.where(h_lum > 0.18, 0.18 / np.maximum(h_lum, 1e-4), 1.0).astype(np.float32)
+    hair_rgb = np.clip(hair_rgb * scale_dark[..., None], 0.0, 1.0)
+    hair_lum = np.clip(luma(hair_rgb), 0.02, 0.22)
+
+    bg_rgb, bg_lum = _local_bg_map(rgb, alpha, float(stats["bg_luma"]))
+    max_dist = max(28.0, 0.14 * min(alpha.shape))
+    band = (alpha > 0.02) & (alpha < 0.96) & (dist <= max_dist)
     warm = rgb[..., 0] - rgb[..., 2]
-    eligible = band & (chroma(rgb) < 0.18) & (warm < 0.02) & (lum > 0.25)  # skin/gold/flowers are warm/colourful
-    w = ndi.gaussian_filter(eligible.astype(np.float32), 1.0)
-    new_alpha = (1 - w) * alpha + w * np.minimum(alpha, a_diff)
-    new_rgb = (1 - w[..., None]) * rgb + w[..., None] * hair_rgb
+    # Keep skin/gold/yellow flowers untouched; target neutral or slightly warm light-wall haze near dark hair.
+    eligible = band & (ch < 0.16) & (warm < 0.075) & (lum > 0.25)
+    if not eligible.any():
+        log.append("defringe_light_bg: skipped (no hazy pixels near dark hair)")
+        return rgb, alpha
+
+    a_diff = np.clip((bg_lum - lum) / np.maximum(bg_lum - hair_lum, 0.22), 0.0, 1.0)
+    # Strongly attenuate pixels close to the local bright wall/curtain color.
+    dist_bg = np.linalg.norm(rgb - bg_rgb, axis=-1)
+    wallness = 1.0 - np.clip((dist_bg - 0.06) / 0.24, 0.0, 1.0)
+    wallness = wallness * wallness * (3.0 - 2.0 * wallness)
+    bright_gate = np.clip((lum - 0.42) / 0.18, 0.0, 1.0)
+    a_clean = np.minimum(alpha, a_diff) * (1.0 - 0.90 * wallness * bright_gate)
+
+    w_a = np.clip(ndi.gaussian_filter(eligible.astype(np.float32), 1.0) * 1.4, 0.0, 1.0)
+    new_alpha = (1.0 - w_a) * alpha + w_a * a_clean
+    w_rgb = np.maximum(eligible.astype(np.float32), w_a)
+    new_rgb = (1.0 - w_rgb[..., None]) * rgb + w_rgb[..., None] * hair_rgb
     log.append(f"defringe_light_bg: ran on {int(eligible.sum())} px")
     return new_rgb.astype(np.float32), new_alpha.astype(np.float32)
 
@@ -247,7 +295,7 @@ def finalize_edges(alpha: np.ndarray, feather: float, smooth: float, shift_edge:
     """UI sliders (Feather / Smooth / Shift Edge)."""
     out = alpha
     if shift_edge:
-        it = min(abs(int(shift_edge)), 15)
+        it = min(abs(shift_edge), 15)
         solid = out > 0.5
         if shift_edge > 0:
             grown = ndi.binary_dilation(solid, iterations=it)

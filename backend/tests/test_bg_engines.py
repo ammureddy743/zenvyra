@@ -36,6 +36,7 @@ def _install_fake_segment(monkeypatch: pytest.MonkeyPatch, subject: np.ndarray) 
             "isnet-general-use",
             "u2net_human_seg",
             "birefnet-general",
+            "u2netp",
         }
         return soft_mask.copy()
 
@@ -115,3 +116,22 @@ def test_api_tier_fallback_sets_warning_header(monkeypatch: pytest.MonkeyPatch) 
     assert resp.status_code == 200
     assert resp.headers["X-Tier-Used"] == "pro"
     assert "ultra" in resp.headers.get("X-Quality-Warning", "").lower()
+
+
+def test_api_low_ram_512mb_falls_back_cleanly(monkeypatch: pytest.MonkeyPatch) -> None:
+    raw_bytes, subject = _make_synthetic_png(160, 120)
+    _install_fake_segment(monkeypatch, subject)
+    monkeypatch.setattr(bg_engines, "available_ram_gb", lambda: 0.4)
+    import bg_engines.engines.quick as quick_mod
+    monkeypatch.setattr(quick_mod, "available_ram_gb", lambda: 0.4)
+
+    client = TestClient(app)
+    resp = client.post(
+        "/api/v1/remove-background",
+        files={"file": ("sample.png", raw_bytes, "image/png")},
+        data={"tier": "pro"},
+    )
+    assert resp.status_code == 200
+    assert resp.headers["X-Tier-Used"] == "quick"
+    assert resp.headers["X-Model-Used"] == "u2netp"
+    assert "pro" in resp.headers.get("X-Quality-Warning", "").lower()

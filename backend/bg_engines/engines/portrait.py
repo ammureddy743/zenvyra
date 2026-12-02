@@ -24,8 +24,8 @@ class PortraitEngine(Engine):
         stats = analyze(rgb, mask)
         log.append(f"analysis: {stats}")
         alpha = refine_with_matting(rgb, mask, work_side=1400)
-        rgb, alpha = defringe_light_bg(rgb, alpha, stats, log)   # skips itself when not needed
         alpha = safe_step("remove_specks", alpha, lambda a: remove_specks(a, 0.02), 0.10, log)
         alpha = safe_step("keep_main_subject", alpha, lambda a: keep_main_subject(a, rgb, 0.10, log), 0.35, log)
+        rgb, alpha = defringe_light_bg(rgb, alpha, stats, log)   # skips itself when not needed
         rgb = decontaminate(rgb, alpha)
         return EngineOutput(rgb, alpha, "u2net_human_seg", log)

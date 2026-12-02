@@ -245,6 +245,7 @@ export function BackgroundRemoverStudio() {
   const [dimensions, setDimensions] = useState<{ w: number; h: number } | null>(null);
 
   const [tier, setTier] = useState<BgTier>("pro");
+  const [tierUsed, setTierUsed] = useState<string | null>(null);
   const [exportFormat, setExportFormat] = useState<ExportFormat>("png");
 
   const [backdropMode, setBackdropMode] = useState<BackdropMode>("transparent");
@@ -257,6 +258,11 @@ export function BackgroundRemoverStudio() {
   const [feather, setFeather] = useState<number>(0);
   const [smooth, setSmooth] = useState<number>(0);
   const [shiftEdge, setShiftEdge] = useState<number>(0);
+
+  const [shadowPreset, setShadowPreset] = useState<"none" | "soft" | "grounded">("none");
+  const [outlinePx, setOutlinePx] = useState<number>(0);
+  const [outlineColor, setOutlineColor] = useState<string>("#ffffff");
+  const [trimTransparent, setTrimTransparent] = useState<boolean>(false);
 
   const [studioView, setStudioView] = useState<StudioView>("compare");
   const [isDragging, setIsDragging] = useState(false);
@@ -338,11 +344,12 @@ export function BackgroundRemoverStudio() {
         }
 
         const serverWarning = response.headers.get("X-Quality-Warning");
-        const tierUsed = response.headers.get("X-Tier-Used");
-        if (tierUsed && tierUsed !== tier) {
+        const resolvedTier = response.headers.get("X-Tier-Used");
+        setTierUsed(resolvedTier);
+        if (resolvedTier && resolvedTier !== tier) {
           setQualityWarning(
             serverWarning ||
-              `Requested ${tier} mode was unavailable; used ${tierUsed} instead.`
+              `Requested ${tier} mode was unavailable; used ${resolvedTier} instead.`
           );
         } else if (serverWarning) {
           setQualityWarning(serverWarning);
@@ -612,7 +619,13 @@ export function BackgroundRemoverStudio() {
     if (!resultUrl || !file) return;
     const baseName = file.name.replace(/\.[^/.]+$/, "");
 
-    if (exportFormat === "png" && backdropMode === "transparent") {
+    if (
+      exportFormat === "png" &&
+      backdropMode === "transparent" &&
+      shadowPreset === "none" &&
+      outlinePx === 0 &&
+      !trimTransparent
+    ) {
       const a = document.createElement("a");
       a.href = resultUrl;
       a.download = `${baseName}-zenvyra-cutout.png`;
@@ -666,10 +679,73 @@ export function BackgroundRemoverStudio() {
         }
       }
 
+      const scaleUnit = Math.max(1, Math.max(canvas.width, canvas.height) / 1000);
+      if (shadowPreset !== "none") {
+        ctx.save();
+        ctx.shadowColor = shadowPreset === "grounded" ? "rgba(0,0,0,0.48)" : "rgba(0,0,0,0.34)";
+        ctx.shadowBlur = (shadowPreset === "grounded" ? 26 : 34) * scaleUnit;
+        ctx.shadowOffsetX = 0;
+        ctx.shadowOffsetY = (shadowPreset === "grounded" ? 28 : 14) * scaleUnit;
+        ctx.drawImage(fg, 0, 0);
+        ctx.restore();
+      }
+
+      if (outlinePx > 0) {
+        const tint = document.createElement("canvas");
+        tint.width = canvas.width;
+        tint.height = canvas.height;
+        const tctx = tint.getContext("2d");
+        if (tctx) {
+          tctx.drawImage(fg, 0, 0);
+          tctx.globalCompositeOperation = "source-in";
+          tctx.fillStyle = outlineColor;
+          tctx.fillRect(0, 0, tint.width, tint.height);
+          const radius = outlinePx * scaleUnit;
+          const steps = 16;
+          for (let i = 0; i < steps; i++) {
+            const ang = (i / steps) * Math.PI * 2;
+            ctx.drawImage(tint, Math.cos(ang) * radius, Math.sin(ang) * radius);
+          }
+        }
+      }
+
       ctx.drawImage(fg, 0, 0);
+
+      let outCanvas = canvas;
+      if (trimTransparent && backdropMode === "transparent" && exportFormat === "png") {
+        const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+        let minX = canvas.width;
+        let minY = canvas.height;
+        let maxX = -1;
+        let maxY = -1;
+        for (let y = 0; y < canvas.height; y++) {
+          const row = y * canvas.width * 4;
+          for (let x = 0; x < canvas.width; x++) {
+            if (imgData[row + x * 4 + 3] > 8) {
+              if (x < minX) minX = x;
+              if (x > maxX) maxX = x;
+              if (y < minY) minY = y;
+              if (y > maxY) maxY = y;
+            }
+          }
+        }
+        if (maxX >= minX && maxY >= minY) {
+          const pad = Math.round(8 * scaleUnit);
+          const sx = Math.max(0, minX - pad);
+          const sy = Math.max(0, minY - pad);
+          const sw = Math.min(canvas.width - sx, maxX - minX + 1 + pad * 2);
+          const sh = Math.min(canvas.height - sy, maxY - minY + 1 + pad * 2);
+          const trimmed = document.createElement("canvas");
+          trimmed.width = sw;
+          trimmed.height = sh;
+          trimmed.getContext("2d")?.drawImage(canvas, sx, sy, sw, sh, 0, 0, sw, sh);
+          outCanvas = trimmed;
+        }
+      }
+
       const mime = exportFormat === "png" ? "image/png" : "image/jpeg";
       const ext = exportFormat === "png" ? "png" : "jpg";
-      canvas.toBlob(
+      outCanvas.toBlob(
         (blob) => {
           if (!blob) return;
           const url = URL.createObjectURL(blob);
@@ -694,12 +770,32 @@ export function BackgroundRemoverStudio() {
     setQualityWarning(null);
     setErrorMsg(null);
     setProcessingMs(null);
+    setTierUsed(null);
     setFeather(0);
     setSmooth(0);
     setShiftEdge(0);
+    setShadowPreset("none");
+    setOutlinePx(0);
+    setTrimTransparent(false);
     setBackdropMode("transparent");
     setStudioView("compare");
   };
+
+  const previewFilterParts: string[] = [];
+  if (outlinePx > 0) {
+    const r = Math.max(1, +(outlinePx * 0.4).toFixed(1));
+    previewFilterParts.push(
+      `drop-shadow(0 0 ${r}px ${outlineColor}) drop-shadow(0 0 ${r}px ${outlineColor})`
+    );
+  }
+  if (shadowPreset === "soft") {
+    previewFilterParts.push("drop-shadow(0px 10px 18px rgba(0,0,0,0.34))");
+  } else if (shadowPreset === "grounded") {
+    previewFilterParts.push("drop-shadow(0px 20px 14px rgba(0,0,0,0.48))");
+  }
+  const activeAfterFilter = previewFilterParts.length
+    ? previewFilterParts.join(" ")
+    : undefined;
 
   const activeGradient =
     GRADIENT_PRESETS.find((g) => g.id === gradientId)?.css ||
@@ -926,6 +1022,7 @@ export function BackgroundRemoverStudio() {
                     <span className="inline-flex items-center gap-1.5 text-xs text-emerald-600 dark:text-emerald-400 font-medium">
                       <CheckCircle2 className="h-4 w-4" />
                       Done in {(processingMs / 1000).toFixed(2)}s
+                      {tierUsed ? ` • ${tierUsed}` : ""}
                       {dimensions ? ` • ${dimensions.w}×${dimensions.h}px` : ""}
                     </span>
                   )}
@@ -942,6 +1039,7 @@ export function BackgroundRemoverStudio() {
                     previewBgImage={
                       backdropMode === "image" ? bgImageUrl : null
                     }
+                    afterFilter={activeAfterFilter}
                   />
                 ) : (
                   <BrushTouchupCanvas
@@ -1214,12 +1312,85 @@ export function BackgroundRemoverStudio() {
                 )}
               </button>
 
+              {/* Pro Subject Polish (Shadow & Sticker Outline) */}
+              {resultUrl && (
+                <div className="border-t border-zinc-200 dark:border-zinc-800 pt-4 space-y-3">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
+                    <Sparkles className="h-3.5 w-3.5" />
+                    Subject Polish
+                  </div>
+
+                  <div>
+                    <div className="text-xs mb-1.5">Drop Shadow</div>
+                    <div className="grid grid-cols-3 gap-1.5 text-xs">
+                      {(
+                        [
+                          { id: "none", label: "None" },
+                          { id: "soft", label: "Soft" },
+                          { id: "grounded", label: "Grounded" },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setShadowPreset(opt.id)}
+                          className={`rounded-lg border py-1.5 font-medium transition-colors ${
+                            shadowPreset === opt.id
+                              ? "border-violet-500 bg-violet-50 dark:bg-violet-950/30 text-violet-700 dark:text-violet-300"
+                              : "border-zinc-200 dark:border-zinc-800"
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between text-xs mb-1">
+                      <span>Sticker Outline</span>
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="color"
+                          value={outlineColor}
+                          onChange={(e) => setOutlineColor(e.target.value)}
+                          title="Outline color"
+                          className="h-5 w-6 cursor-pointer rounded border border-zinc-300 dark:border-zinc-700 bg-transparent"
+                        />
+                        <span className="font-mono text-zinc-500">{outlinePx}px</span>
+                      </div>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={12}
+                      step={1}
+                      value={outlinePx}
+                      onChange={(e) => setOutlinePx(Number(e.target.value))}
+                      className="w-full accent-violet-600"
+                    />
+                  </div>
+                </div>
+              )}
+
               {/* Export Section */}
               {resultUrl && (
                 <div className="border-t border-zinc-200 dark:border-zinc-800 pt-4 space-y-3">
                   <label className="block text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
                     Export Full Resolution
                   </label>
+
+                  {exportFormat === "png" && backdropMode === "transparent" && (
+                    <label className="flex items-center gap-2 text-xs text-zinc-600 dark:text-zinc-300 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={trimTransparent}
+                        onChange={(e) => setTrimTransparent(e.target.checked)}
+                        className="rounded accent-violet-600"
+                      />
+                      Trim empty transparent margins
+                    </label>
+                  )}
 
                   <div className="grid grid-cols-2 gap-2 text-xs">
                     <button
