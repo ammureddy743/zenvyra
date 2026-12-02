@@ -338,3 +338,88 @@ def test_stage_feature_enforcement_returns_400(monkeypatch: pytest.MonkeyPatch) 
         data={"tier": "pro", "batch_size": "30"},
     )
     assert r_batch.status_code == 400
+
+
+def test_ecommerce_preset_output_size_and_padding(monkeypatch: pytest.MonkeyPatch) -> None:
+    raw_bytes, subject = _make_synthetic_png(600, 400)
+    _install_fake_segment(monkeypatch, subject)
+    monkeypatch.setattr(bg_engines, "available_ram_gb", lambda: 8.0)
+
+    client = TestClient(app)
+    resp = client.post(
+        "/api/v1/remove-background",
+        files={"file": ("prod.png", raw_bytes, "image/png")},
+        data={
+            "tier": "pro",
+            "export_format": "png",
+            "ecommerce": "true",
+            "ecommerce_size": "1200",
+            "ecommerce_padding": "10",
+            "ecommerce_bg": "#ffffff",
+        },
+    )
+    assert resp.status_code == 200
+    out_img = Image.open(io.BytesIO(resp.content))
+    assert out_img.size == (1200, 1200)
+    # 10% padding border at corner must match white background
+    assert tuple(out_img.convert("RGB").getpixel((5, 5))) == (255, 255, 255)
+
+
+def test_drop_shadow_and_formats_with_icc(monkeypatch: pytest.MonkeyPatch) -> None:
+    from PIL import ImageCms
+
+    h, w = 200, 200
+    yy, xx = np.mgrid[:h, :w]
+    subj = ((xx - 100) ** 2 / 40 ** 2 + (yy - 80) ** 2 / 40 ** 2) < 1
+    arr = np.full((h, w, 3), 240, dtype=np.uint8)
+    arr[subj] = (30, 60, 120)
+    srgb = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+    buf = io.BytesIO()
+    Image.fromarray(arr, "RGB").save(buf, "PNG", icc_profile=srgb)
+    raw_icc = buf.getvalue()
+    _install_fake_segment(monkeypatch, subj)
+    monkeypatch.setattr(bg_engines, "available_ram_gb", lambda: 8.0)
+
+    res_shadow = process_background_removal(
+        raw_icc,
+        tier="pro",
+        export_format="png",
+        drop_shadow=True,
+        shadow_opacity=40,
+        shadow_blur=20,
+        shadow_offset_y=20,
+    )
+    shadow_img = Image.open(io.BytesIO(res_shadow.image_bytes))
+    assert shadow_img.mode == "RGBA"
+    assert len(shadow_img.info.get("icc_profile", b"")) > 0
+    # Pixels directly below subject (y=130, x=100) should have non-zero shadow alpha
+    alpha_arr = np.asarray(shadow_img)[:, :, 3]
+    assert int(alpha_arr[130, 100]) > 5
+
+    for fmt, expected_pil in [("webp", "WEBP"), ("tiff", "TIFF")]:
+        res_fmt = process_background_removal(raw_icc, tier="pro", export_format=fmt)  # type: ignore[arg-type]
+        fmt_img = Image.open(io.BytesIO(res_fmt.image_bytes))
+        assert fmt_img.format == expected_pil
+        assert fmt_img.mode == "RGBA"
+        assert len(fmt_img.info.get("icc_profile", b"")) > 0
+
+    # Standard (balanced) has keep_icc=False, so ICC profile is omitted
+    res_no_icc = process_background_removal(raw_icc, tier="balanced", export_format="webp")
+    no_icc_img = Image.open(io.BytesIO(res_no_icc.image_bytes))
+    assert no_icc_img.format == "WEBP"
+    assert len(no_icc_img.info.get("icc_profile", b"")) == 0
+
+
+def test_hair_detail_blend_between_mask_and_refined(monkeypatch: pytest.MonkeyPatch) -> None:
+    from bg_engines.common import blend_hair_detail
+
+    raw_mask = np.array([[0.0, 0.2, 0.8, 1.0]], dtype=np.float32)
+    refined = np.array([[0.0, 0.6, 0.4, 1.0]], dtype=np.float32)
+
+    out_0 = blend_hair_detail(raw_mask, refined, 0)
+    out_50 = blend_hair_detail(raw_mask, refined, 50)
+    out_100 = blend_hair_detail(raw_mask, refined, 100)
+
+    assert np.allclose(out_0, raw_mask, atol=1e-5)
+    assert np.allclose(out_50, 0.5 * raw_mask + 0.5 * refined, atol=1e-5)
+    assert np.allclose(out_100, refined, atol=1e-5)

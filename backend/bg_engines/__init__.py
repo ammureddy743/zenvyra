@@ -18,9 +18,13 @@ from typing import Literal
 import numpy as np
 from PIL import Image, ImageOps
 
+from . import models
 from .common import (
     available_ram_gb,
+    blend_hair_detail,
+    compute_drop_shadow_alpha,
     finalize_edges,
+    frame_ecommerce_square,
     free_memory,
     refine_alpha_guided_strips,
     resize_f32,
@@ -30,7 +34,7 @@ from .engines import ENGINES, EngineUnavailable
 from .stages import STAGE_BY_ID, STAGES, normalize_format
 
 Tier = Literal["quick", "balanced", "portrait", "pro", "ultra"]
-ExportFormat = Literal["png", "jpeg", "mask"]
+ExportFormat = Literal["png", "jpg", "jpeg", "webp", "tiff", "mask"]
 
 STRIP_ROWS = 1024
 TIER_WORK_SIDE: dict[str, int] = {
@@ -86,44 +90,81 @@ def _max_output_side(ram_gb: float, stage_max_px: int = 6000) -> int:
     return min(cap, 3600) if ram_gb < 3.0 else cap
 
 
+def _run_with_captured_mask(engine, work_img: Image.Image) -> tuple[object, np.ndarray | None]:
+    """Run engine while capturing raw model mask(s) without altering engine module logic."""
+    orig_segment = models.segment
+    captured: list[np.ndarray] = []
+
+    def tracking_segment(img: Image.Image, model: str, max_side: int) -> np.ndarray:
+        mask = orig_segment(img, model, max_side)
+        captured.append(mask)
+        return mask
+
+    models.segment = tracking_segment
+    try:
+        out = engine.run(work_img)
+    finally:
+        models.segment = orig_segment
+
+    if not captured:
+        return out, None
+    if len(captured) == 1:
+        return out, captured[0]
+    a, b = captured[0], captured[1]
+    area_a, area_b = float((a > 0.5).mean()), float((b > 0.5).mean())
+    if area_a > 0 and 0.3 * area_a <= area_b <= 3.0 * area_a:
+        return out, np.maximum(a, b)
+    return out, a
+
+
 def _composite_strips_u8(
     img_u8: np.ndarray,
     alpha: np.ndarray,
     clean_rgb: np.ndarray,
-    export_format: ExportFormat,
+    composite_bg: bool,
     bg_color: str,
+    shadow_alpha: np.ndarray | None = None,
 ) -> np.ndarray:
     """Build final uint8 image in 1024-row strips using exact original RGB inside subject."""
     height, width, _ = img_u8.shape
-    channels = 3 if export_format == "jpeg" else 4
+    channels = 3 if composite_bg else 4
     out_u8 = np.empty((height, width, channels), dtype=np.uint8)
-    bg = np.array(_parse_hex(bg_color), dtype=np.float32) / 255.0 if export_format == "jpeg" else None
+    bg = np.array(_parse_hex(bg_color), dtype=np.float32) / 255.0 if composite_bg else None
 
     for y0 in range(0, height, STRIP_ROWS):
         y1 = min(height, y0 + STRIP_ROWS)
         strip_orig_u8 = img_u8[y0:y1]
-        strip_a = alpha[y0:y1]
-        edge = (strip_a > 0.01) & (strip_a < 0.97)
+        fg_a = alpha[y0:y1]
+        sh_a = shadow_alpha[y0:y1] if shadow_alpha is not None else None
+        out_a = np.clip(fg_a + sh_a * (1.0 - fg_a), 0.0, 1.0) if sh_a is not None else fg_a
+        edge = (fg_a > 0.01) & (fg_a < 0.97)
 
         if edge.any():
             clean_strip = upsample_rgb_strip(clean_rgb, width, height, y0, y1)
             orig_f32 = strip_orig_u8.astype(np.float32) / 255.0
-            w_clean = np.where(edge, np.clip((0.97 - strip_a) / 0.12, 0.0, 1.0), 0.0).astype(np.float32)
-            strip_rgb_f32 = (1.0 - w_clean[..., None]) * orig_f32 + w_clean[..., None] * clean_strip
-        elif bg is not None:
+            w_clean = np.where(edge, np.clip((0.97 - fg_a) / 0.12, 0.0, 1.0), 0.0).astype(np.float32)
+            strip_rgb_f32: np.ndarray | None = (1.0 - w_clean[..., None]) * orig_f32 + w_clean[..., None] * clean_strip
+        elif bg is not None or sh_a is not None:
             strip_rgb_f32 = strip_orig_u8.astype(np.float32) / 255.0
         else:
             strip_rgb_f32 = None
 
         if bg is not None and strip_rgb_f32 is not None:
-            comp = strip_rgb_f32 * strip_a[..., None] + bg[None, None, :] * (1.0 - strip_a[..., None])
+            comp = strip_rgb_f32 * fg_a[..., None] + bg[None, None, :] * (1.0 - out_a[..., None])
             out_u8[y0:y1] = np.clip(np.rint(comp * 255.0), 0, 255).astype(np.uint8)
         else:
-            if strip_rgb_f32 is not None:
+            if sh_a is not None and strip_rgb_f32 is not None:
+                unprem = np.where(
+                    out_a[..., None] > 1e-6,
+                    strip_rgb_f32 * (fg_a / np.maximum(out_a, 1e-6))[..., None],
+                    1.0,
+                )
+                rgb_u8 = np.clip(np.rint(unprem * 255.0), 0, 255).astype(np.uint8)
+            elif strip_rgb_f32 is not None:
                 rgb_u8 = np.clip(np.rint(strip_rgb_f32 * 255.0), 0, 255).astype(np.uint8)
             else:
                 rgb_u8 = strip_orig_u8.copy()
-            a8 = np.clip(np.rint(strip_a * 255.0), 0, 255).astype(np.uint8)
+            a8 = np.clip(np.rint(out_a * 255.0), 0, 255).astype(np.uint8)
             rgb_u8[a8 == 0] = 255
             out_u8[y0:y1, :, :3] = rgb_u8
             out_u8[y0:y1, :, 3] = a8
@@ -139,20 +180,40 @@ def process_background_removal(
     feather: float = 0.0,
     smooth: float = 0.0,
     shift_edge: int = 0,
+    hair_detail: int = 50,
+    drop_shadow: bool = False,
+    shadow_opacity: int = 25,
+    shadow_blur: int = 30,
+    shadow_offset_y: int = 12,
+    ecommerce: bool = False,
+    ecommerce_size: int = 2000,
+    ecommerce_padding: int = 8,
+    ecommerce_bg: str | None = None,
+    keep_icc: bool = True,
+    composite_bg: bool | None = None,
 ) -> BgRemovalResult:
     started = time.perf_counter()
     tier = UI_TO_TIER.get(tier, tier)  # accept UI labels too
     if tier not in ENGINES:
         raise ValueError(f"unknown tier {tier!r}; use one of {list(ENGINES)}")
 
+    norm_fmt = normalize_format(export_format)
     stage_features = STAGE_BY_ID[tier]["features"]
     stage_max_px = int(stage_features["max_output_px"])
     if not stage_features["edge_sliders"]:
         feather = 0.0
         smooth = 0.0
         shift_edge = 0
+    if not stage_features["hair_detail"]:
+        hair_detail = 100
+    if not stage_features["drop_shadow"]:
+        drop_shadow = False
+    if not stage_features["ecommerce_preset"]:
+        ecommerce = False
 
-    img = ImageOps.exif_transpose(Image.open(BytesIO(raw_bytes))).convert("RGB")
+    orig_pil = Image.open(BytesIO(raw_bytes))
+    icc_profile = orig_pil.info.get("icc_profile") if (keep_icc and stage_features["keep_icc"]) else None
+    img = ImageOps.exif_transpose(orig_pil).convert("RGB")
     warning = None
     used = tier
     with _LOCK:
@@ -165,6 +226,7 @@ def process_background_removal(
 
             work_cache: dict[int, Image.Image] = {}
             out = None
+            raw_mask = None
             work_side_used = max(width, height)
             while out is None:
                 engine = ENGINES[used]
@@ -180,7 +242,7 @@ def process_background_removal(
                             work_cache[target_side] = w_copy
                         work_img = work_cache[target_side]
                     work_side_used = max(work_img.size)
-                    out = engine.run(work_img)
+                    out, raw_mask = _run_with_captured_mask(engine, work_img)
                 except (EngineUnavailable, MemoryError) as exc:
                     if engine.fallback is None:
                         if used != "quick":
@@ -192,30 +254,84 @@ def process_background_removal(
                     used = engine.fallback
             work_cache.clear()
 
+            refined_work = out.alpha
+            if stage_features["hair_detail"] and raw_mask is not None:
+                refined_work = blend_hair_detail(raw_mask, refined_work, hair_detail)
+
             img_u8 = np.asarray(img, dtype=np.uint8)
-            alpha_full = resize_f32(out.alpha, (width, height))
+            alpha_full = resize_f32(refined_work, (width, height))
             scale_ratio = max(width, height) / float(max(1, work_side_used))
             gf_radius = max(3, min(8, round(4.0 * scale_ratio)))
             alpha_refined = refine_alpha_guided_strips(
                 img_u8, alpha_full, radius=gf_radius, eps=1.5e-4, strip_rows=STRIP_ROWS
             )
             alpha = finalize_edges(alpha_refined, feather, smooth, shift_edge)
-            if export_format == "mask":
+            clean_rgb = out.rgb
+
+            if ecommerce:
+                img_u8, alpha, clean_rgb = frame_ecommerce_square(
+                    img_u8,
+                    alpha,
+                    clean_rgb,
+                    size=ecommerce_size,
+                    padding_percent=ecommerce_padding,
+                )
+                height, width = alpha.shape
+
+            shadow_alpha = (
+                compute_drop_shadow_alpha(
+                    alpha,
+                    opacity=shadow_opacity,
+                    blur=shadow_blur,
+                    offset_y=shadow_offset_y,
+                )
+                if drop_shadow
+                else None
+            )
+
+            eff_bg_color = ecommerce_bg if (ecommerce and ecommerce_bg) else bg_color
+            if norm_fmt == "mask":
                 out_u8 = np.clip(np.rint(alpha * 255.0), 0, 255).astype(np.uint8)
+                do_composite = False
             else:
-                out_u8 = _composite_strips_u8(img_u8, alpha, out.rgb, export_format, bg_color)
+                if composite_bg is not None:
+                    do_composite = composite_bg
+                elif norm_fmt == "jpg":
+                    do_composite = True
+                elif ecommerce and eff_bg_color.lower() != "transparent":
+                    do_composite = True
+                else:
+                    do_composite = False
+                out_u8 = _composite_strips_u8(
+                    img_u8,
+                    alpha,
+                    clean_rgb,
+                    composite_bg=do_composite,
+                    bg_color=eff_bg_color,
+                    shadow_alpha=shadow_alpha,
+                )
         finally:
             free_memory()
 
     buf = BytesIO()
-    if export_format == "mask":
+    icc_kwargs = {"icc_profile": icc_profile} if icc_profile else {}
+    if norm_fmt == "mask":
         Image.fromarray(out_u8, "L").save(buf, "PNG", compress_level=1)
         ctype = "image/png"
-    elif export_format == "jpeg":
-        Image.fromarray(out_u8, "RGB").save(buf, "JPEG", quality=96, subsampling=0, optimize=True)
+    elif norm_fmt == "jpg":
+        Image.fromarray(out_u8, "RGB").save(buf, "JPEG", quality=96, subsampling=0, optimize=True, **icc_kwargs)
         ctype = "image/jpeg"
+    elif norm_fmt == "webp":
+        mode = "RGB" if out_u8.shape[2] == 3 else "RGBA"
+        Image.fromarray(out_u8, mode).save(buf, "WEBP", quality=95, **icc_kwargs)
+        ctype = "image/webp"
+    elif norm_fmt == "tiff":
+        mode = "RGB" if out_u8.shape[2] == 3 else "RGBA"
+        Image.fromarray(out_u8, mode).save(buf, "TIFF", compression="tiff_deflate", **icc_kwargs)
+        ctype = "image/tiff"
     else:
-        Image.fromarray(out_u8, "RGBA").save(buf, "PNG", compress_level=1)
+        mode = "RGB" if out_u8.shape[2] == 3 else "RGBA"
+        Image.fromarray(out_u8, mode).save(buf, "PNG", compress_level=1, **icc_kwargs)
         ctype = "image/png"
 
     ms = int((time.perf_counter() - started) * 1000)

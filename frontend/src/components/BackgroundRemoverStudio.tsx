@@ -227,6 +227,29 @@ interface BatchItem {
   error?: string;
 }
 
+interface SavedBgPreset {
+  name: string;
+  tier: BgTier;
+  feather: number;
+  smooth: number;
+  shiftEdge: number;
+  hairDetail: number;
+  backdropMode: BackdropMode;
+  bgColor: string;
+  dropShadowEnabled: boolean;
+  shadowOpacity: number;
+  shadowBlur: number;
+  shadowOffsetY: number;
+  ecommerceEnabled: boolean;
+  ecommerceSize: number;
+  ecommercePadding: number;
+  ecommerceBg: string;
+  exportFormat: ExportFormat;
+  keepIcc: boolean;
+}
+
+const PRESETS_STORAGE_KEY = "zenvyra_bg_presets";
+
 const COLOR_SWATCHES = [
   "#ffffff",
   "#f4f4f5",
@@ -342,8 +365,23 @@ export function BackgroundRemoverStudio() {
   const [feather, setFeather] = useState<number>(0);
   const [smooth, setSmooth] = useState<number>(0);
   const [shiftEdge, setShiftEdge] = useState<number>(0);
+  const [hairDetail, setHairDetail] = useState<number>(50);
 
-  const [shadowPreset, setShadowPreset] = useState<"none" | "soft" | "grounded">("none");
+  const [dropShadowEnabled, setDropShadowEnabled] = useState<boolean>(false);
+  const [shadowOpacity, setShadowOpacity] = useState<number>(25);
+  const [shadowBlur, setShadowBlur] = useState<number>(30);
+  const [shadowOffsetY, setShadowOffsetY] = useState<number>(12);
+
+  const [ecommerceEnabled, setEcommerceEnabled] = useState<boolean>(false);
+  const [ecommerceSize, setEcommerceSize] = useState<number>(2000);
+  const [ecommercePadding, setEcommercePadding] = useState<number>(8);
+  const [ecommerceBg, setEcommerceBg] = useState<string>("#ffffff");
+
+  const [keepIcc, setKeepIcc] = useState<boolean>(true);
+  const [savedPresets, setSavedPresets] = useState<SavedBgPreset[]>([]);
+  const [presetNameInput, setPresetNameInput] = useState<string>("");
+  const [selectedPresetName, setSelectedPresetName] = useState<string>("");
+
   const [outlinePx, setOutlinePx] = useState<number>(0);
   const [outlineColor, setOutlineColor] = useState<string>("#ffffff");
   const [trimTransparent, setTrimTransparent] = useState<boolean>(false);
@@ -402,6 +440,15 @@ export function BackgroundRemoverStudio() {
         }
       })
       .catch(() => {});
+    try {
+      const raw = window.localStorage.getItem(PRESETS_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) setSavedPresets(parsed);
+      }
+    } catch {
+      // ignore localStorage read failure
+    }
   }, []);
 
   useEffect(() => {
@@ -449,9 +496,17 @@ export function BackgroundRemoverStudio() {
         formData.append("tier", tier);
         formData.append("export_format", "png");
         formData.append("bg_color", bgColor);
-        formData.append("feather", String(feather));
-        formData.append("smooth", String(smooth));
-        formData.append("shift_edge", String(shiftEdge));
+        if (stageFeatures.edge_sliders) {
+          formData.append("feather", String(feather));
+          formData.append("smooth", String(smooth));
+          formData.append("shift_edge", String(shiftEdge));
+        }
+        if (stageFeatures.hair_detail) {
+          formData.append("hair_detail", String(hairDetail));
+        }
+        if (stageFeatures.keep_icc) {
+          formData.append("keep_icc", String(keepIcc));
+        }
 
         const response = await fetchWithBackendWakeup("/api/v1/remove-background", {
           method: "POST",
@@ -508,7 +563,21 @@ export function BackgroundRemoverStudio() {
         setIsProcessing(false);
       }
     },
-    [credits, tier, bgColor, feather, smooth, shiftEdge, dimensions, consumeCredit]
+    [
+      credits,
+      tier,
+      bgColor,
+      feather,
+      smooth,
+      shiftEdge,
+      hairDetail,
+      keepIcc,
+      stageFeatures.edge_sliders,
+      stageFeatures.hair_detail,
+      stageFeatures.keep_icc,
+      dimensions,
+      consumeCredit,
+    ]
   );
 
   const handleSelectedFile = useCallback(
@@ -658,9 +727,30 @@ export function BackgroundRemoverStudio() {
         formData.append("tier", tier);
         formData.append("export_format", "png");
         formData.append("bg_color", bgColor);
-        formData.append("feather", String(feather));
-        formData.append("smooth", String(smooth));
-        formData.append("shift_edge", String(shiftEdge));
+        formData.append("batch_size", String(batchItems.length));
+        if (stageFeatures.edge_sliders) {
+          formData.append("feather", String(feather));
+          formData.append("smooth", String(smooth));
+          formData.append("shift_edge", String(shiftEdge));
+        }
+        if (stageFeatures.hair_detail) {
+          formData.append("hair_detail", String(hairDetail));
+        }
+        if (stageFeatures.drop_shadow && dropShadowEnabled) {
+          formData.append("drop_shadow", "true");
+          formData.append("shadow_opacity", String(shadowOpacity));
+          formData.append("shadow_blur", String(shadowBlur));
+          formData.append("shadow_offset_y", String(shadowOffsetY));
+        }
+        if (stageFeatures.ecommerce_preset && ecommerceEnabled) {
+          formData.append("ecommerce", "true");
+          formData.append("ecommerce_size", String(ecommerceSize));
+          formData.append("ecommerce_padding", String(ecommercePadding));
+          formData.append("ecommerce_bg", ecommerceBg);
+        }
+        if (stageFeatures.keep_icc) {
+          formData.append("keep_icc", String(keepIcc));
+        }
 
         const controller = new AbortController();
         const timeoutId = window.setTimeout(() => controller.abort(), 120_000);
@@ -788,19 +878,40 @@ export function BackgroundRemoverStudio() {
   const handleDownload = async () => {
     if (!resultUrl || !file) return;
     const baseName = file.name.replace(/\.[^/.]+$/, "");
+    const activeShadow = stageFeatures.drop_shadow && dropShadowEnabled;
+    const activeEcommerce = stageFeatures.ecommerce_preset && ecommerceEnabled;
+    const needsServerExport =
+      exportFormat !== "png" ||
+      backdropMode === "color" ||
+      activeShadow ||
+      activeEcommerce;
 
-    // Server-side full-resolution compositing for solid color JPEG
-    if (
-      backdropMode === "color" &&
-      exportFormat === "jpg" &&
-      shadowPreset === "none" &&
-      outlinePx === 0
-    ) {
-      const solidKey = `${file.name}-${file.size}-${file.lastModified}-${tier}-${feather}-${smooth}-${shiftEdge}-${bgColor}`;
-      if (solidCacheRef.current?.key === solidKey) {
+    // Server-side full-resolution export for jpg/webp/tiff, solid color, ecommerce, or drop shadow
+    if (needsServerExport && outlinePx === 0 && !trimTransparent) {
+      const cacheKey = JSON.stringify({
+        f: `${file.name}-${file.size}-${file.lastModified}`,
+        tier,
+        exportFormat,
+        backdropMode,
+        bgColor,
+        feather: stageFeatures.edge_sliders ? feather : 0,
+        smooth: stageFeatures.edge_sliders ? smooth : 0,
+        shiftEdge: stageFeatures.edge_sliders ? shiftEdge : 0,
+        hairDetail: stageFeatures.hair_detail ? hairDetail : null,
+        activeShadow,
+        shadowOpacity,
+        shadowBlur,
+        shadowOffsetY,
+        activeEcommerce,
+        ecommerceSize,
+        ecommercePadding,
+        ecommerceBg,
+        keepIcc: stageFeatures.keep_icc ? keepIcc : false,
+      });
+      if (solidCacheRef.current?.key === cacheKey) {
         const a = document.createElement("a");
         a.href = solidCacheRef.current.url;
-        a.download = `${baseName}-zenvyra.jpg`;
+        a.download = `${baseName}-zenvyra.${exportFormat}`;
         a.click();
         return;
       }
@@ -811,11 +922,39 @@ export function BackgroundRemoverStudio() {
         const formData = new FormData();
         formData.append("file", uploadFile);
         formData.append("tier", tier);
-        formData.append("export_format", "jpeg");
+        formData.append("export_format", exportFormat);
         formData.append("bg_color", bgColor);
-        formData.append("feather", String(feather));
-        formData.append("smooth", String(smooth));
-        formData.append("shift_edge", String(shiftEdge));
+        formData.append(
+          "composite_bg",
+          String(
+            exportFormat === "jpg" ||
+              backdropMode === "color" ||
+              (activeEcommerce && ecommerceBg !== "transparent")
+          )
+        );
+        if (stageFeatures.edge_sliders) {
+          formData.append("feather", String(feather));
+          formData.append("smooth", String(smooth));
+          formData.append("shift_edge", String(shiftEdge));
+        }
+        if (stageFeatures.hair_detail) {
+          formData.append("hair_detail", String(hairDetail));
+        }
+        if (activeShadow) {
+          formData.append("drop_shadow", "true");
+          formData.append("shadow_opacity", String(shadowOpacity));
+          formData.append("shadow_blur", String(shadowBlur));
+          formData.append("shadow_offset_y", String(shadowOffsetY));
+        }
+        if (activeEcommerce) {
+          formData.append("ecommerce", "true");
+          formData.append("ecommerce_size", String(ecommerceSize));
+          formData.append("ecommerce_padding", String(ecommercePadding));
+          formData.append("ecommerce_bg", ecommerceBg);
+        }
+        if (stageFeatures.keep_icc) {
+          formData.append("keep_icc", String(keepIcc));
+        }
 
         const response = await fetchWithBackendWakeup("/api/v1/remove-background", {
           method: "POST",
@@ -823,21 +962,21 @@ export function BackgroundRemoverStudio() {
         });
         if (!response.ok) {
           const errJson = await response.json().catch(() => null);
-          throw new Error(errJson?.detail || "Could not export solid background JPEG.");
+          throw new Error(errJson?.detail || "Could not export processed image.");
         }
         const blob = await response.blob();
         const url = URL.createObjectURL(blob);
         if (solidCacheRef.current) {
           URL.revokeObjectURL(solidCacheRef.current.url);
         }
-        solidCacheRef.current = { key: solidKey, url };
+        solidCacheRef.current = { key: cacheKey, url };
         const a = document.createElement("a");
         a.href = url;
-        a.download = `${baseName}-zenvyra.jpg`;
+        a.download = `${baseName}-zenvyra.${exportFormat}`;
         a.click();
       } catch (err) {
         setErrorMsg(
-          err instanceof Error ? err.message : "Could not export solid background JPEG."
+          err instanceof Error ? err.message : "Could not export processed image."
         );
       } finally {
         setIsDownloadingBg(false);
@@ -848,7 +987,8 @@ export function BackgroundRemoverStudio() {
     if (
       exportFormat === "png" &&
       backdropMode === "transparent" &&
-      shadowPreset === "none" &&
+      !activeShadow &&
+      !activeEcommerce &&
       outlinePx === 0 &&
       !trimTransparent
     ) {
@@ -874,12 +1014,12 @@ export function BackgroundRemoverStudio() {
       }
 
       const scaleUnit = Math.max(1, Math.max(canvas.width, canvas.height) / 1000);
-      if (shadowPreset !== "none") {
+      if (activeShadow) {
         ctx.save();
-        ctx.shadowColor = shadowPreset === "grounded" ? "rgba(0,0,0,0.48)" : "rgba(0,0,0,0.34)";
-        ctx.shadowBlur = (shadowPreset === "grounded" ? 26 : 34) * scaleUnit;
+        ctx.shadowColor = `rgba(0,0,0,${(shadowOpacity / 100).toFixed(2)})`;
+        ctx.shadowBlur = shadowBlur * scaleUnit;
         ctx.shadowOffsetX = 0;
-        ctx.shadowOffsetY = (shadowPreset === "grounded" ? 28 : 14) * scaleUnit;
+        ctx.shadowOffsetY = shadowOffsetY * scaleUnit;
         ctx.drawImage(fg, 0, 0);
         ctx.restore();
       }
@@ -1029,11 +1169,79 @@ export function BackgroundRemoverStudio() {
     setFeather(0);
     setSmooth(0);
     setShiftEdge(0);
-    setShadowPreset("none");
+    setHairDetail(50);
+    setDropShadowEnabled(false);
+    setShadowOpacity(25);
+    setShadowBlur(30);
+    setShadowOffsetY(12);
+    setEcommerceEnabled(false);
+    setEcommerceSize(2000);
+    setEcommercePadding(8);
+    setEcommerceBg("#ffffff");
+    setKeepIcc(true);
     setOutlinePx(0);
     setTrimTransparent(false);
     setBackdropMode("transparent");
     setStudioView("compare");
+  };
+
+  const handleSavePreset = () => {
+    const clean = presetNameInput.trim() || `${activeStage.name} Preset`;
+    const nextPreset: SavedBgPreset = {
+      name: clean,
+      tier,
+      feather,
+      smooth,
+      shiftEdge,
+      hairDetail,
+      backdropMode,
+      bgColor,
+      dropShadowEnabled,
+      shadowOpacity,
+      shadowBlur,
+      shadowOffsetY,
+      ecommerceEnabled,
+      ecommerceSize,
+      ecommercePadding,
+      ecommerceBg,
+      exportFormat,
+      keepIcc,
+    };
+    const nextList = [
+      nextPreset,
+      ...savedPresets.filter((p) => p.name !== clean),
+    ].slice(0, 20);
+    setSavedPresets(nextList);
+    setSelectedPresetName(clean);
+    setPresetNameInput("");
+    try {
+      window.localStorage.setItem(PRESETS_STORAGE_KEY, JSON.stringify(nextList));
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  const handleLoadPreset = (name: string) => {
+    setSelectedPresetName(name);
+    const found = savedPresets.find((p) => p.name === name);
+    if (!found) return;
+    setTier(found.tier);
+    setFeather(found.feather);
+    setSmooth(found.smooth);
+    setShiftEdge(found.shiftEdge);
+    setHairDetail(found.hairDetail);
+    setBackdropMode(found.backdropMode);
+    setBgColor(found.bgColor);
+    setDropShadowEnabled(found.dropShadowEnabled);
+    setShadowOpacity(found.shadowOpacity);
+    setShadowBlur(found.shadowBlur);
+    setShadowOffsetY(found.shadowOffsetY);
+    setEcommerceEnabled(found.ecommerceEnabled);
+    setEcommerceSize(found.ecommerceSize);
+    setEcommercePadding(found.ecommercePadding);
+    setEcommerceBg(found.ecommerceBg);
+    setExportFormat(found.exportFormat);
+    setKeepIcc(found.keepIcc);
   };
 
   const previewFilterParts: string[] = [];
@@ -1043,10 +1251,12 @@ export function BackgroundRemoverStudio() {
       `drop-shadow(0 0 ${r}px ${outlineColor}) drop-shadow(0 0 ${r}px ${outlineColor})`
     );
   }
-  if (shadowPreset === "soft") {
-    previewFilterParts.push("drop-shadow(0px 10px 18px rgba(0,0,0,0.34))");
-  } else if (shadowPreset === "grounded") {
-    previewFilterParts.push("drop-shadow(0px 20px 14px rgba(0,0,0,0.48))");
+  if (stageFeatures.drop_shadow && dropShadowEnabled) {
+    previewFilterParts.push(
+      `drop-shadow(0px ${Math.round(shadowOffsetY * 0.5)}px ${Math.round(
+        shadowBlur * 0.45
+      )}px rgba(0,0,0,${(shadowOpacity / 100).toFixed(2)}))`
+    );
   }
   const activeAfterFilter = previewFilterParts.length
     ? previewFilterParts.join(" ")
@@ -1584,6 +1794,38 @@ export function BackgroundRemoverStudio() {
                     />
                   </div>
                 </div>
+
+                {/* Hair Detail Control */}
+                <div className="pt-2 border-t border-zinc-200/70 dark:border-zinc-800/70">
+                  <div className="flex items-center justify-between gap-2 text-xs mb-1">
+                    <span>Hair Detail</span>
+                    {!stageFeatures.hair_detail ? (() => {
+                      const req = findUpgradeStageForFeature("hair_detail");
+                      return (
+                        <button
+                          type="button"
+                          onClick={() => setTier(req.id)}
+                          className="inline-flex items-center gap-1 rounded-md border border-amber-300/70 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800 hover:bg-amber-100 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-300"
+                        >
+                          <Lock className="h-3 w-3" />
+                          Available in {req.name}
+                        </button>
+                      );
+                    })() : (
+                      <span className="font-mono text-zinc-500">{hairDetail}%</span>
+                    )}
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    step={5}
+                    disabled={!stageFeatures.hair_detail}
+                    value={hairDetail}
+                    onChange={(e) => setHairDetail(Number(e.target.value))}
+                    className="w-full accent-violet-600 disabled:opacity-45"
+                  />
+                </div>
               </div>
 
               {/* Re-process Action */}
@@ -1611,17 +1853,27 @@ export function BackgroundRemoverStudio() {
                 )}
               </button>
 
-              {/* Pro Subject Polish (Shadow & Sticker Outline) */}
+              {/* Pro Subject Polish (Shadow, E-commerce, Sticker Outline & Presets) */}
               {resultUrl && (
-                <div className="border-t border-zinc-200 dark:border-zinc-800 pt-4 space-y-3">
+                <div className="border-t border-zinc-200 dark:border-zinc-800 pt-4 space-y-3.5">
                   <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
                     <Sparkles className="h-3.5 w-3.5" />
                     Subject Polish
                   </div>
 
-                  <div>
-                    <div className="flex items-center justify-between gap-2 text-xs mb-1.5">
-                      <span>Drop Shadow</span>
+                  {/* Soft Drop Shadow */}
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <label className="flex items-center gap-2 font-medium cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          disabled={!stageFeatures.drop_shadow}
+                          checked={stageFeatures.drop_shadow && dropShadowEnabled}
+                          onChange={(e) => setDropShadowEnabled(e.target.checked)}
+                          className="rounded accent-violet-600 disabled:opacity-45"
+                        />
+                        Soft Drop Shadow
+                      </label>
                       {!stageFeatures.drop_shadow && (() => {
                         const req = findUpgradeStageForFeature("drop_shadow");
                         return (
@@ -1636,29 +1888,136 @@ export function BackgroundRemoverStudio() {
                         );
                       })()}
                     </div>
-                    <div className="grid grid-cols-3 gap-1.5 text-xs">
-                      {(
-                        [
-                          { id: "none", label: "None" },
-                          { id: "soft", label: "Soft" },
-                          { id: "grounded", label: "Grounded" },
-                        ] as const
-                      ).map((opt) => (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          disabled={!stageFeatures.drop_shadow}
-                          onClick={() => setShadowPreset(opt.id)}
-                          className={`rounded-lg border py-1.5 font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
-                            shadowPreset === opt.id
-                              ? "border-violet-500 bg-violet-50 dark:bg-violet-950/30 text-violet-700 dark:text-violet-300"
-                              : "border-zinc-200 dark:border-zinc-800"
-                          }`}
-                        >
-                          {opt.label}
-                        </button>
-                      ))}
+                    {stageFeatures.drop_shadow && dropShadowEnabled && (
+                      <div className="space-y-2 rounded-xl border border-zinc-200 dark:border-zinc-800 p-2.5 text-xs">
+                        <div>
+                          <div className="flex justify-between mb-0.5">
+                            <span>Opacity</span>
+                            <span className="font-mono text-zinc-500">{shadowOpacity}%</span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0}
+                            max={60}
+                            step={5}
+                            value={shadowOpacity}
+                            onChange={(e) => setShadowOpacity(Number(e.target.value))}
+                            className="w-full accent-violet-600"
+                          />
+                        </div>
+                        <div>
+                          <div className="flex justify-between mb-0.5">
+                            <span>Blur</span>
+                            <span className="font-mono text-zinc-500">{shadowBlur}px</span>
+                          </div>
+                          <input
+                            type="range"
+                            min={10}
+                            max={60}
+                            step={2}
+                            value={shadowBlur}
+                            onChange={(e) => setShadowBlur(Number(e.target.value))}
+                            className="w-full accent-violet-600"
+                          />
+                        </div>
+                        <div>
+                          <div className="flex justify-between mb-0.5">
+                            <span>Offset Y</span>
+                            <span className="font-mono text-zinc-500">{shadowOffsetY}px</span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0}
+                            max={40}
+                            step={2}
+                            value={shadowOffsetY}
+                            onChange={(e) => setShadowOffsetY(Number(e.target.value))}
+                            className="w-full accent-violet-600"
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* E-commerce Square Preset */}
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <label className="flex items-center gap-2 font-medium cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          disabled={!stageFeatures.ecommerce_preset}
+                          checked={stageFeatures.ecommerce_preset && ecommerceEnabled}
+                          onChange={(e) => setEcommerceEnabled(e.target.checked)}
+                          className="rounded accent-violet-600 disabled:opacity-45"
+                        />
+                        E-commerce Square
+                      </label>
+                      {!stageFeatures.ecommerce_preset && (() => {
+                        const req = findUpgradeStageForFeature("ecommerce_preset");
+                        return (
+                          <button
+                            type="button"
+                            onClick={() => setTier(req.id)}
+                            className="inline-flex items-center gap-1 rounded-md border border-amber-300/70 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800 hover:bg-amber-100 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-300"
+                          >
+                            <Lock className="h-3 w-3" />
+                            Available in {req.name}
+                          </button>
+                        );
+                      })()}
                     </div>
+                    {stageFeatures.ecommerce_preset && ecommerceEnabled && (
+                      <div className="space-y-2 rounded-xl border border-zinc-200 dark:border-zinc-800 p-2.5 text-xs">
+                        <div>
+                          <div className="flex justify-between mb-0.5">
+                            <span>Canvas Size</span>
+                            <span className="font-mono text-zinc-500">{ecommerceSize}×{ecommerceSize}px</span>
+                          </div>
+                          <input
+                            type="range"
+                            min={1000}
+                            max={4000}
+                            step={200}
+                            value={ecommerceSize}
+                            onChange={(e) => setEcommerceSize(Number(e.target.value))}
+                            className="w-full accent-violet-600"
+                          />
+                        </div>
+                        <div>
+                          <div className="flex justify-between mb-0.5">
+                            <span>Padding</span>
+                            <span className="font-mono text-zinc-500">{ecommercePadding}%</span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0}
+                            max={20}
+                            step={1}
+                            value={ecommercePadding}
+                            onChange={(e) => setEcommercePadding(Number(e.target.value))}
+                            className="w-full accent-violet-600"
+                          />
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span>Canvas BG</span>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => setEcommerceBg("#ffffff")}
+                              className={`rounded border px-2 py-0.5 ${ecommerceBg === "#ffffff" ? "border-violet-500 bg-violet-50 dark:bg-violet-950/30" : "border-zinc-200 dark:border-zinc-700"}`}
+                            >
+                              White
+                            </button>
+                            <input
+                              type="color"
+                              value={ecommerceBg === "transparent" ? "#ffffff" : ecommerceBg}
+                              onChange={(e) => setEcommerceBg(e.target.value)}
+                              className="h-6 w-7 cursor-pointer rounded border border-zinc-300 dark:border-zinc-700 bg-transparent"
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    )}
                   </div>
 
                   <div>
@@ -1688,12 +2047,77 @@ export function BackgroundRemoverStudio() {
                 </div>
               )}
 
+              {/* Saved Presets (Browser localStorage) */}
+              {stageFeatures.presets && (
+                <div className="border-t border-zinc-200 dark:border-zinc-800 pt-4 space-y-2.5">
+                  <label className="block text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
+                    Saved Presets
+                  </label>
+                  <div className="flex gap-1.5">
+                    <input
+                      type="text"
+                      value={presetNameInput}
+                      onChange={(e) => setPresetNameInput(e.target.value)}
+                      placeholder="Preset name..."
+                      className="min-w-0 flex-1 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-transparent px-2.5 py-1.5 text-xs outline-none focus:border-violet-500"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleSavePreset}
+                      className="shrink-0 rounded-lg bg-violet-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-violet-500"
+                    >
+                      Save preset
+                    </button>
+                  </div>
+                  {savedPresets.length > 0 && (
+                    <select
+                      value={selectedPresetName}
+                      onChange={(e) => handleLoadPreset(e.target.value)}
+                      className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 text-xs outline-none focus:border-violet-500"
+                    >
+                      <option value="">Load saved preset...</option>
+                      {savedPresets.map((p) => (
+                        <option key={p.name} value={p.name}>
+                          {p.name} ({p.tier})
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+              )}
+
               {/* Export Section */}
               {resultUrl && (
                 <div className="border-t border-zinc-200 dark:border-zinc-800 pt-4 space-y-3">
                   <label className="block text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
                     Export Full Resolution
                   </label>
+
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <label className="flex items-center gap-2 text-zinc-600 dark:text-zinc-300 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        disabled={!stageFeatures.keep_icc}
+                        checked={stageFeatures.keep_icc && keepIcc}
+                        onChange={(e) => setKeepIcc(e.target.checked)}
+                        className="rounded accent-violet-600 disabled:opacity-45"
+                      />
+                      Keep colour profile (ICC)
+                    </label>
+                    {!stageFeatures.keep_icc && (() => {
+                      const req = findUpgradeStageForFeature("keep_icc");
+                      return (
+                        <button
+                          type="button"
+                          onClick={() => setTier(req.id)}
+                          className="inline-flex items-center gap-1 rounded-md border border-amber-300/70 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800 hover:bg-amber-100 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-300"
+                        >
+                          <Lock className="h-3 w-3" />
+                          Available in {req.name}
+                        </button>
+                      );
+                    })()}
+                  </div>
 
                   {exportFormat === "png" && backdropMode === "transparent" && (
                     <label className="flex items-center gap-2 text-xs text-zinc-600 dark:text-zinc-300 cursor-pointer select-none">

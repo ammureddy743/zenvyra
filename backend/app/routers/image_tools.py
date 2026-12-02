@@ -5,7 +5,7 @@ from fastapi import APIRouter, File, Form, HTTPException, Response, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from PIL import UnidentifiedImageError
 
-from bg_engines import Tier, UI_TO_TIER, process_background_removal
+from bg_engines import ExportFormat, Tier, UI_TO_TIER, process_background_removal
 from bg_engines.stages import (
     STAGE_BY_ID,
     lowest_stage_for_feature,
@@ -71,12 +71,20 @@ async def remove_background(
     model: str | None = Form(None),
     export_format: str = Form("png"),
     bg_color: str = Form("#ffffff"),
+    composite_bg: bool | None = Form(None),
     feather: float = Form(0.0),
     smooth: float = Form(0.0),
     shift_edge: int = Form(0),
     hair_detail: int | None = Form(None),
     drop_shadow: bool = Form(False),
+    shadow_opacity: int = Form(25),
+    shadow_blur: int = Form(30),
+    shadow_offset_y: int = Form(12),
     ecommerce: bool = Form(False),
+    ecommerce_size: int = Form(2000),
+    ecommerce_padding: int = Form(8),
+    ecommerce_bg: str | None = Form(None),
+    keep_icc: bool = Form(True),
     batch_size: int = Form(1),
 ):
     resolved_tier = _resolve_tier(tier, model)
@@ -115,9 +123,7 @@ async def remove_background(
         )
 
     raw_bytes = await read_and_validate_bg_image(file)
-    engine_fmt: Literal["png", "jpeg", "mask"] = (
-        "mask" if norm_fmt == "mask" else ("jpeg" if norm_fmt == "jpg" else "png")
-    )
+    engine_fmt = cast(ExportFormat, norm_fmt)
 
     try:
         result = await run_in_threadpool(
@@ -129,6 +135,17 @@ async def remove_background(
             feather=max(0.0, min(feather, 20.0)),
             smooth=max(0.0, min(smooth, 10.0)),
             shift_edge=max(-10, min(shift_edge, 10)),
+            hair_detail=50 if hair_detail is None else max(0, min(hair_detail, 100)),
+            drop_shadow=drop_shadow,
+            shadow_opacity=max(0, min(shadow_opacity, 60)),
+            shadow_blur=max(10, min(shadow_blur, 60)),
+            shadow_offset_y=max(0, min(shadow_offset_y, 40)),
+            ecommerce=ecommerce,
+            ecommerce_size=max(1000, min(ecommerce_size, 4000)),
+            ecommerce_padding=max(0, min(ecommerce_padding, 20)),
+            ecommerce_bg=ecommerce_bg,
+            keep_icc=keep_icc,
+            composite_bg=composite_bg,
         )
     except UnidentifiedImageError:
         raise HTTPException(

@@ -378,3 +378,116 @@ def upsample_rgb_strip(clean_rgb: np.ndarray, out_width: int, out_height: int, y
         for c in range(3)
     ]
     return np.stack(chans, axis=2)
+
+
+def blend_hair_detail(raw_mask: np.ndarray, refined: np.ndarray, hair_detail: int) -> np.ndarray:
+    """Blend between raw model mask (0) and full matting+defringe alpha (100) inside 0.03-0.97 edge band."""
+    t = max(0.0, min(1.0, float(hair_detail) / 100.0))
+    if abs(t - 1.0) < 1e-6:
+        return refined
+    if raw_mask.shape != refined.shape:
+        raw_mask = resize_f32(raw_mask, (refined.shape[1], refined.shape[0]))
+    band = ((refined > 0.03) & (refined < 0.97)) | (
+        (raw_mask > 0.03) & (raw_mask < 0.97) & (refined > 0.01)
+    )
+    blended = raw_mask * (1.0 - t) + refined * t
+    return np.where(band, np.clip(blended, 0.0, 1.0), refined).astype(np.float32)
+
+
+def compute_drop_shadow_alpha(
+    alpha: np.ndarray,
+    opacity: int = 25,
+    blur: int = 30,
+    offset_y: int = 12,
+) -> np.ndarray:
+    """Build a soft float32 drop-shadow mask from the subject alpha."""
+    op = max(0, min(60, int(opacity))) / 100.0
+    bl = max(10, min(60, int(blur)))
+    oy = max(0, min(40, int(offset_y)))
+    h, w = alpha.shape
+    if op <= 0.0:
+        return np.zeros_like(alpha, dtype=np.float32)
+
+    if max(h, w) > 2400:
+        scale = 2400.0 / float(max(h, w))
+        sw, sh = max(1, round(w * scale)), max(1, round(h * scale))
+        work = resize_f32(alpha, (sw, sh))
+        blurred = resize_f32(ndi.gaussian_filter(work, sigma=max(1.0, bl * 0.5 * scale)), (w, h))
+    else:
+        blurred = ndi.gaussian_filter(alpha, sigma=bl * 0.5)
+
+    if oy > 0 and oy < h:
+        shifted = np.zeros_like(blurred, dtype=np.float32)
+        shifted[oy:, :] = blurred[:-oy, :]
+    else:
+        shifted = blurred
+    return np.clip(shifted * op, 0.0, 1.0).astype(np.float32)
+
+
+def frame_ecommerce_square(
+    img_u8: np.ndarray,
+    alpha: np.ndarray,
+    clean_rgb: np.ndarray,
+    size: int = 2000,
+    padding_percent: int = 8,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Crop cutout to its alpha bounding box, scale to fit inside padded square, and center."""
+    target = max(1000, min(4000, int(size)))
+    pad_pct = max(0, min(20, int(padding_percent)))
+    ys, xs = np.where(alpha > 0.02)
+    h, w = alpha.shape
+    if len(xs) > 0 and len(ys) > 0:
+        x0, x1 = int(xs.min()), int(xs.max()) + 1
+        y0, y1 = int(ys.min()), int(ys.max()) + 1
+    else:
+        x0, y0, x1, y1 = 0, 0, w, h
+
+    crop_img_u8 = img_u8[y0:y1, x0:x1]
+    crop_alpha = alpha[y0:y1, x0:x1]
+    ch_w, cw_w, _ = clean_rgb.shape
+    if ch_w == h and cw_w == w:
+        crop_clean = clean_rgb[y0:y1, x0:x1]
+    else:
+        wx0 = x0 * cw_w / float(w)
+        wy0 = y0 * ch_w / float(h)
+        wx1 = x1 * cw_w / float(w)
+        wy1 = y1 * ch_w / float(h)
+        crop_h_px, crop_w_px = crop_alpha.shape
+        chans = [
+            np.clip(
+                np.asarray(
+                    Image.fromarray(clean_rgb[:, :, c].astype(np.float32), mode="F").resize(
+                        (crop_w_px, crop_h_px), Image.Resampling.BICUBIC, box=(wx0, wy0, wx1, wy1)
+                    ),
+                    dtype=np.float32,
+                ),
+                0.0,
+                1.0,
+            )
+            for c in range(3)
+        ]
+        crop_clean = np.stack(chans, axis=2)
+
+    crop_h, crop_w = crop_alpha.shape
+    pad_px = round(target * pad_pct / 100.0)
+    inner = max(1, target - 2 * pad_px)
+    scale = inner / float(max(1, max(crop_w, crop_h)))
+    new_w = max(1, round(crop_w * scale))
+    new_h = max(1, round(crop_h * scale))
+
+    resized_u8 = np.asarray(
+        Image.fromarray(crop_img_u8, "RGB").resize((new_w, new_h), Image.Resampling.LANCZOS),
+        dtype=np.uint8,
+    )
+    resized_alpha = resize_f32(crop_alpha, (new_w, new_h))
+    resized_clean = resize_f32(crop_clean, (new_w, new_h))
+
+    out_u8 = np.full((target, target, 3), 255, dtype=np.uint8)
+    out_alpha = np.zeros((target, target), dtype=np.float32)
+    out_clean = np.full((target, target, 3), 1.0, dtype=np.float32)
+    ox = (target - new_w) // 2
+    oy = (target - new_h) // 2
+    out_u8[oy : oy + new_h, ox : ox + new_w] = resized_u8
+    out_alpha[oy : oy + new_h, ox : ox + new_w] = resized_alpha
+    out_clean[oy : oy + new_h, ox : ox + new_w] = resized_clean
+    return out_u8, out_alpha, out_clean
