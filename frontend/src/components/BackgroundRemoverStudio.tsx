@@ -267,14 +267,42 @@ const PHOTO_TYPE_PRESETS: ReadonlyArray<{ id: PhotoTypeId; label: string }> = [
   { id: "proof", label: "Proof / Culling" },
 ];
 
-const COLOR_SWATCHES = [
-  "#ffffff",
-  "#f4f4f5",
-  "#18181b",
-  "#dbeafe",
-  "#fce7f3",
-  "#dcfce7",
-];
+const BG_PRESETS = [
+  { id: "white", label: "White", hex: "#ffffff" },
+  { id: "black", label: "Black", hex: "#000000" },
+  { id: "light-grey", label: "Light grey", hex: "#f2f2f2" },
+  { id: "studio-blue", label: "Studio blue", hex: "#dbeafe" },
+] as const;
+
+function getBgColorSlug(hex: string): string {
+  const norm = hex.trim().toLowerCase();
+  const preset = BG_PRESETS.find((p) => p.hex === norm);
+  return preset ? preset.id : norm.replace(/^#/, "");
+}
+
+async function compositeCutoutOnBg(cutoutUrl: string, bgHex: string): Promise<Blob> {
+  const img = new Image();
+  img.crossOrigin = "anonymous";
+  await new Promise<void>((resolve, reject) => {
+    img.onload = () => resolve();
+    img.onerror = () => reject(new Error("Failed to composite cached cutout."));
+    img.src = cutoutUrl;
+  });
+  const canvas = document.createElement("canvas");
+  canvas.width = img.naturalWidth;
+  canvas.height = img.naturalHeight;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) throw new Error("Canvas context unavailable.");
+  ctx.fillStyle = bgHex;
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(img, 0, 0);
+  return new Promise<Blob>((resolve, reject) => {
+    canvas.toBlob(
+      (b) => (b ? resolve(b) : reject(new Error("Failed to encode PNG."))),
+      "image/png"
+    );
+  });
+}
 
 const SAMPLES = [
   {
@@ -362,7 +390,7 @@ export function BackgroundRemoverStudio() {
   const batchItemsRef = useRef<BatchItem[]>([]);
   const suggestSeqRef = useRef(0);
   const maskCacheRef = useRef<{ key: string; url: string } | null>(null);
-  const solidCacheRef = useRef<{ key: string; url: string } | null>(null);
+  const solidCacheRef = useRef<Map<string, string>>(new Map());
 
   const [file, setFile] = useState<File | null>(null);
   const [originalUrl, setOriginalUrl] = useState<string | null>(null);
@@ -609,9 +637,9 @@ export function BackgroundRemoverStudio() {
         URL.revokeObjectURL(maskCacheRef.current.url);
         maskCacheRef.current = null;
       }
-      if (solidCacheRef.current) {
-        URL.revokeObjectURL(solidCacheRef.current.url);
-        solidCacheRef.current = null;
+      if (solidCacheRef.current.size > 0) {
+        solidCacheRef.current.forEach((cachedUrl) => URL.revokeObjectURL(cachedUrl));
+        solidCacheRef.current.clear();
       }
       setStudioView("compare");
 
@@ -867,20 +895,49 @@ export function BackgroundRemoverStudio() {
   };
 
   const downloadBatchZip = async () => {
-    const completed = batchItems.filter((item) => item.status === "success" && item.resultUrl);
+    const completed = batchItems.filter((item) => item.status === "success");
     if (!completed.length) return;
     try {
       const usedNames = new Map<string, number>();
-      const entries = await Promise.all(completed.map(async (item) => {
+      const suffix = backdropMode === "color" ? getBgColorSlug(bgColor) : "cutout";
+      const entries: { name: string; data: Blob }[] = [];
+
+      // Sequential processing / assembly — never fire parallel server requests
+      for (const item of completed) {
         const base = item.file.name.replace(/\.[^/.]+$/, "") || "image";
         const count = usedNames.get(base) ?? 0;
         usedNames.set(base, count + 1);
-        const filename = count === 0 ? `${base}-cutout.png` : `${base}-${count + 1}-cutout.png`;
-        return {
-          name: filename,
-          data: await fetch(item.resultUrl!).then((response) => response.blob()),
-        };
-      }));
+        const filename = count === 0 ? `${base}-${suffix}.png` : `${base}-${count + 1}-${suffix}.png`;
+
+        let blob: Blob;
+        if (item.resultUrl) {
+          if (backdropMode === "color") {
+            blob = await compositeCutoutOnBg(item.resultUrl, bgColor);
+          } else {
+            blob = await fetch(item.resultUrl).then((r) => r.blob());
+          }
+        } else {
+          const uploadFile = await prepareUploadImage(item.file);
+          const fd = new FormData();
+          fd.append("file", uploadFile);
+          fd.append("tier", tier);
+          fd.append("export_format", backdropMode === "color" ? "png_flat" : "png");
+          fd.append("bg_color", bgColor);
+          if (stageFeatures.edge_sliders) {
+            fd.append("feather", String(feather));
+            fd.append("smooth", String(smooth));
+            fd.append("shift_edge", String(shiftEdge));
+          }
+          const resp = await fetch(`${API_BASE}/api/v1/remove-background`, {
+            method: "POST",
+            body: fd,
+          });
+          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+          blob = await resp.blob();
+        }
+        entries.push({ name: filename, data: blob });
+      }
+
       const zip = await createZip(entries);
       const zipUrl = URL.createObjectURL(zip);
       const link = document.createElement("a");
@@ -893,117 +950,137 @@ export function BackgroundRemoverStudio() {
     }
   };
 
-  const handleDownload = async () => {
+  const buildServerExportKey = (targetFmt: string) =>
+    JSON.stringify({
+      f: file ? `${file.name}-${file.size}-${file.lastModified}` : "",
+      tier,
+      targetFmt,
+      backdropMode,
+      bgColor,
+      feather: stageFeatures.edge_sliders ? feather : 0,
+      smooth: stageFeatures.edge_sliders ? smooth : 0,
+      shiftEdge: stageFeatures.edge_sliders ? shiftEdge : 0,
+      hairDetail: stageFeatures.hair_detail ? hairDetail : null,
+      activeShadow: stageFeatures.drop_shadow && dropShadowEnabled,
+      shadowOpacity,
+      shadowBlur,
+      shadowOffsetY,
+      activeEcommerce: stageFeatures.ecommerce_preset && ecommerceEnabled,
+      ecommerceSize,
+      ecommercePadding,
+      ecommerceBg,
+      keepIcc: stageFeatures.keep_icc ? keepIcc : false,
+    });
+
+  const downloadFromServer = async (
+    targetFmt: "png" | "png_flat" | "jpg" | "webp" | "tiff",
+    downloadFilename: string
+  ) => {
+    if (!file) return;
+    const cacheKey = buildServerExportKey(targetFmt);
+    const cached = solidCacheRef.current.get(cacheKey);
+    if (cached) {
+      const a = document.createElement("a");
+      a.href = cached;
+      a.download = downloadFilename;
+      a.click();
+      return;
+    }
+
+    const activeShadow = stageFeatures.drop_shadow && dropShadowEnabled;
+    const activeEcommerce = stageFeatures.ecommerce_preset && ecommerceEnabled;
+    setIsDownloadingBg(true);
+    setErrorMsg(null);
+    try {
+      const uploadFile = await prepareUploadImage(file);
+      const formData = new FormData();
+      formData.append("file", uploadFile);
+      formData.append("tier", tier);
+      formData.append("export_format", targetFmt);
+      formData.append("bg_color", bgColor);
+      formData.append(
+        "composite_bg",
+        String(
+          targetFmt === "png_flat" ||
+            targetFmt === "jpg" ||
+            backdropMode === "color" ||
+            (activeEcommerce && ecommerceBg !== "transparent")
+        )
+      );
+      if (stageFeatures.edge_sliders) {
+        formData.append("feather", String(feather));
+        formData.append("smooth", String(smooth));
+        formData.append("shift_edge", String(shiftEdge));
+      }
+      if (stageFeatures.hair_detail) {
+        formData.append("hair_detail", String(hairDetail));
+      }
+      if (activeShadow) {
+        formData.append("drop_shadow", "true");
+        formData.append("shadow_opacity", String(shadowOpacity));
+        formData.append("shadow_blur", String(shadowBlur));
+        formData.append("shadow_offset_y", String(shadowOffsetY));
+      }
+      if (activeEcommerce) {
+        formData.append("ecommerce", "true");
+        formData.append("ecommerce_size", String(ecommerceSize));
+        formData.append("ecommerce_padding", String(ecommercePadding));
+        formData.append("ecommerce_bg", ecommerceBg);
+      }
+      if (stageFeatures.keep_icc) {
+        formData.append("keep_icc", String(keepIcc));
+      }
+
+      const response = await fetchWithBackendWakeup("/api/v1/remove-background", {
+        method: "POST",
+        body: formData,
+      });
+      if (!response.ok) {
+        const errJson = await response.json().catch(() => null);
+        throw new Error(errJson?.detail || "Could not export processed image.");
+      }
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      solidCacheRef.current.set(cacheKey, url);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = downloadFilename;
+      a.click();
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : "Could not export processed image."
+      );
+    } finally {
+      setIsDownloadingBg(false);
+    }
+  };
+
+  const handleDownload = async (overrideFmt?: "png" | "png_flat" | "jpg" | "webp" | "tiff") => {
     if (!resultUrl || !file) return;
     const baseName = file.name.replace(/\.[^/.]+$/, "");
+    const chosenFmt = overrideFmt ?? (backdropMode === "color" && exportFormat === "png" ? "png_flat" : exportFormat);
     const activeShadow = stageFeatures.drop_shadow && dropShadowEnabled;
     const activeEcommerce = stageFeatures.ecommerce_preset && ecommerceEnabled;
     const needsServerExport =
-      exportFormat !== "png" ||
+      chosenFmt !== "png" ||
       backdropMode === "color" ||
       activeShadow ||
       activeEcommerce;
 
-    // Server-side full-resolution export for jpg/webp/tiff, solid color, ecommerce, or drop shadow
-    if (needsServerExport && outlinePx === 0 && !trimTransparent) {
-      const cacheKey = JSON.stringify({
-        f: `${file.name}-${file.size}-${file.lastModified}`,
-        tier,
-        exportFormat,
-        backdropMode,
-        bgColor,
-        feather: stageFeatures.edge_sliders ? feather : 0,
-        smooth: stageFeatures.edge_sliders ? smooth : 0,
-        shiftEdge: stageFeatures.edge_sliders ? shiftEdge : 0,
-        hairDetail: stageFeatures.hair_detail ? hairDetail : null,
-        activeShadow,
-        shadowOpacity,
-        shadowBlur,
-        shadowOffsetY,
-        activeEcommerce,
-        ecommerceSize,
-        ecommercePadding,
-        ecommerceBg,
-        keepIcc: stageFeatures.keep_icc ? keepIcc : false,
-      });
-      if (solidCacheRef.current?.key === cacheKey) {
-        const a = document.createElement("a");
-        a.href = solidCacheRef.current.url;
-        a.download = `${baseName}-zenvyra.${exportFormat}`;
-        a.click();
-        return;
-      }
-      setIsDownloadingBg(true);
-      setErrorMsg(null);
-      try {
-        const uploadFile = await prepareUploadImage(file);
-        const formData = new FormData();
-        formData.append("file", uploadFile);
-        formData.append("tier", tier);
-        formData.append("export_format", exportFormat);
-        formData.append("bg_color", bgColor);
-        formData.append(
-          "composite_bg",
-          String(
-            exportFormat === "jpg" ||
-              backdropMode === "color" ||
-              (activeEcommerce && ecommerceBg !== "transparent")
-          )
-        );
-        if (stageFeatures.edge_sliders) {
-          formData.append("feather", String(feather));
-          formData.append("smooth", String(smooth));
-          formData.append("shift_edge", String(shiftEdge));
-        }
-        if (stageFeatures.hair_detail) {
-          formData.append("hair_detail", String(hairDetail));
-        }
-        if (activeShadow) {
-          formData.append("drop_shadow", "true");
-          formData.append("shadow_opacity", String(shadowOpacity));
-          formData.append("shadow_blur", String(shadowBlur));
-          formData.append("shadow_offset_y", String(shadowOffsetY));
-        }
-        if (activeEcommerce) {
-          formData.append("ecommerce", "true");
-          formData.append("ecommerce_size", String(ecommerceSize));
-          formData.append("ecommerce_padding", String(ecommercePadding));
-          formData.append("ecommerce_bg", ecommerceBg);
-        }
-        if (stageFeatures.keep_icc) {
-          formData.append("keep_icc", String(keepIcc));
-        }
+    const ext = chosenFmt === "png_flat" ? "png" : chosenFmt;
+    const filename =
+      backdropMode === "color" || chosenFmt === "jpg" || chosenFmt === "png_flat"
+        ? `${baseName}-${getBgColorSlug(bgColor)}.${ext}`
+        : `${baseName}-cutout.${ext}`;
 
-        const response = await fetchWithBackendWakeup("/api/v1/remove-background", {
-          method: "POST",
-          body: formData,
-        });
-        if (!response.ok) {
-          const errJson = await response.json().catch(() => null);
-          throw new Error(errJson?.detail || "Could not export processed image.");
-        }
-        const blob = await response.blob();
-        const url = URL.createObjectURL(blob);
-        if (solidCacheRef.current) {
-          URL.revokeObjectURL(solidCacheRef.current.url);
-        }
-        solidCacheRef.current = { key: cacheKey, url };
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = `${baseName}-zenvyra.${exportFormat}`;
-        a.click();
-      } catch (err) {
-        setErrorMsg(
-          err instanceof Error ? err.message : "Could not export processed image."
-        );
-      } finally {
-        setIsDownloadingBg(false);
-      }
+    // Server-side full-resolution export for png_flat/jpg/webp/tiff, solid color, ecommerce, or drop shadow
+    if (needsServerExport && outlinePx === 0 && !trimTransparent) {
+      await downloadFromServer(chosenFmt, filename);
       return;
     }
 
     if (
-      exportFormat === "png" &&
+      chosenFmt === "png" &&
       backdropMode === "transparent" &&
       !activeShadow &&
       !activeEcommerce &&
@@ -1012,7 +1089,7 @@ export function BackgroundRemoverStudio() {
     ) {
       const a = document.createElement("a");
       a.href = resultUrl;
-      a.download = `${baseName}-zenvyra-cutout.png`;
+      a.download = `${baseName}-cutout.png`;
       a.click();
       return;
     }
@@ -1026,7 +1103,7 @@ export function BackgroundRemoverStudio() {
       const ctx = canvas.getContext("2d");
       if (!ctx) return;
 
-      if (backdropMode === "color" || (backdropMode === "transparent" && exportFormat === "jpg")) {
+      if (backdropMode === "color" || (backdropMode === "transparent" && chosenFmt === "jpg")) {
         ctx.fillStyle = bgColor;
         ctx.fillRect(0, 0, canvas.width, canvas.height);
       }
@@ -1064,7 +1141,7 @@ export function BackgroundRemoverStudio() {
       ctx.drawImage(fg, 0, 0);
 
       let outCanvas = canvas;
-      if (trimTransparent && backdropMode === "transparent" && exportFormat === "png") {
+      if (trimTransparent && backdropMode === "transparent" && chosenFmt === "png") {
         const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
         let minX = canvas.width;
         let minY = canvas.height;
@@ -1095,15 +1172,14 @@ export function BackgroundRemoverStudio() {
         }
       }
 
-      const mime = exportFormat === "png" ? "image/png" : "image/jpeg";
-      const ext = exportFormat === "png" ? "png" : "jpg";
+      const mime = chosenFmt === "jpg" ? "image/jpeg" : "image/png";
       outCanvas.toBlob(
         (blob) => {
           if (!blob) return;
           const url = URL.createObjectURL(blob);
           const a = document.createElement("a");
           a.href = url;
-          a.download = `${baseName}-zenvyra.${ext}`;
+          a.download = filename;
           a.click();
           URL.revokeObjectURL(url);
         },
@@ -1180,9 +1256,9 @@ export function BackgroundRemoverStudio() {
       URL.revokeObjectURL(maskCacheRef.current.url);
       maskCacheRef.current = null;
     }
-    if (solidCacheRef.current) {
-      URL.revokeObjectURL(solidCacheRef.current.url);
-      solidCacheRef.current = null;
+    if (solidCacheRef.current.size > 0) {
+      solidCacheRef.current.forEach((cachedUrl) => URL.revokeObjectURL(cachedUrl));
+      solidCacheRef.current.clear();
     }
     setFeather(0);
     setSmooth(0);
@@ -1315,6 +1391,89 @@ export function BackgroundRemoverStudio() {
     ? previewFilterParts.join(" ")
     : undefined;
 
+  const renderBackgroundControl = () => (
+    <div className="space-y-2.5">
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
+          <Palette className="h-3.5 w-3.5" />
+          Background
+        </div>
+        {backdropMode === "color" && (
+          <span className="font-mono text-[11px] text-zinc-500 dark:text-zinc-400">
+            {bgColor.toLowerCase()}
+          </span>
+        )}
+      </div>
+
+      <div className="flex flex-wrap items-center gap-1.5 text-xs">
+        <button
+          type="button"
+          onClick={() => setBackdropMode("transparent")}
+          className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 font-medium transition-colors ${
+            backdropMode === "transparent"
+              ? "border-violet-500 bg-violet-50 text-violet-700 dark:bg-violet-950/30 dark:text-violet-300"
+              : "border-zinc-200 dark:border-zinc-700 hover:bg-zinc-50 dark:hover:bg-zinc-800"
+          }`}
+        >
+          <span className="h-3.5 w-3.5 rounded border border-zinc-300 bg-checkerboard dark:border-zinc-600" />
+          Transparent
+        </button>
+
+        {BG_PRESETS.map((preset) => {
+          const active =
+            backdropMode === "color" && bgColor.toLowerCase() === preset.hex;
+          return (
+            <button
+              key={preset.id}
+              type="button"
+              onClick={() => {
+                setBackdropMode("color");
+                setBgColor(preset.hex);
+              }}
+              aria-label={`Set background to ${preset.label} (${preset.hex})`}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 font-medium transition-colors ${
+                active
+                  ? "border-violet-500 bg-violet-50 text-violet-700 dark:bg-violet-950/30 dark:text-violet-300"
+                  : "border-zinc-200 dark:border-zinc-700 hover:bg-zinc-50 dark:hover:bg-zinc-800"
+              }`}
+            >
+              <span
+                className="h-3.5 w-3.5 rounded-full border border-zinc-300 dark:border-zinc-600"
+                style={{ backgroundColor: preset.hex }}
+              />
+              {preset.label}
+            </button>
+          );
+        })}
+
+        <label className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 px-2 py-1 cursor-pointer hover:bg-zinc-50 dark:hover:bg-zinc-800">
+          <input
+            type="color"
+            value={bgColor}
+            onChange={(e) => {
+              setBackdropMode("color");
+              setBgColor(e.target.value);
+            }}
+            aria-label="Custom background colour"
+            title="Custom colour"
+            className="h-4 w-5 cursor-pointer rounded border-0 bg-transparent p-0"
+          />
+          <span>Custom</span>
+        </label>
+
+        <button
+          type="button"
+          disabled
+          aria-disabled="true"
+          title="Image backgrounds coming soon"
+          className="inline-flex items-center gap-1 rounded-lg border border-dashed border-zinc-300 dark:border-zinc-700 px-2.5 py-1.5 text-zinc-400 opacity-60 cursor-not-allowed"
+        >
+          Image (coming soon)
+        </button>
+      </div>
+    </div>
+  );
+
   if (batchMode) {
     const queuedItems = batchItems.filter((item) => item.status === "queued");
     const completedItems = batchItems.filter((item) => item.status === "success");
@@ -1377,6 +1536,11 @@ export function BackgroundRemoverStudio() {
             </span>
           </div>
 
+          {/* Batch Background Selector */}
+          <div className="rounded-xl border border-zinc-200 bg-zinc-50/60 p-3 dark:border-zinc-800 dark:bg-zinc-950/40">
+            {renderBackgroundControl()}
+          </div>
+
           {batchItems.length > 0 ? <>
             <div className="space-y-1.5">
               <div className="flex items-center justify-between text-xs text-zinc-600 dark:text-zinc-400">
@@ -1394,7 +1558,14 @@ export function BackgroundRemoverStudio() {
                   <img
                     src={item.resultUrl || item.thumbUrl}
                     alt={item.file.name}
-                    className="h-11 w-11 shrink-0 rounded-lg border border-zinc-200 object-cover bg-checkerboard dark:border-zinc-700"
+                    style={
+                      item.resultUrl && backdropMode === "color"
+                        ? { backgroundColor: bgColor }
+                        : undefined
+                    }
+                    className={`h-11 w-11 shrink-0 rounded-lg border border-zinc-200 object-cover dark:border-zinc-700 ${
+                      item.resultUrl && backdropMode === "color" ? "" : "bg-checkerboard"
+                    }`}
                   />
                 )}
                 <div className="min-w-0 flex-1">
@@ -1662,84 +1833,6 @@ export function BackgroundRemoverStudio() {
           {/* Right: Controls Sidebar */}
           <div className="lg:col-span-4 space-y-5">
             <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-5 space-y-5">
-              {/* Background control */}
-              {resultUrl && (
-                <div className="space-y-3 border-b border-zinc-200 dark:border-zinc-800 pb-5">
-                  <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
-                    <Palette className="h-3.5 w-3.5" />
-                    Background
-                  </div>
-
-                  <div className="grid grid-cols-3 gap-1 rounded-xl bg-zinc-100 dark:bg-zinc-950 p-1 text-[11px] font-semibold">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setBackdropMode("transparent");
-                        setExportFormat("png");
-                      }}
-                      className={`rounded-lg py-1.5 transition-colors ${
-                        backdropMode === "transparent"
-                          ? "bg-white dark:bg-zinc-800 text-zinc-900 dark:text-white shadow-sm"
-                          : "text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200"
-                      }`}
-                    >
-                      Transparent
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setBackdropMode("color");
-                        if (stageFeatures.formats.includes("jpg")) {
-                          setExportFormat("jpg");
-                        }
-                      }}
-                      className={`rounded-lg py-1.5 transition-colors ${
-                        backdropMode === "color"
-                          ? "bg-white dark:bg-zinc-800 text-zinc-900 dark:text-white shadow-sm"
-                          : "text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200"
-                      }`}
-                    >
-                      Solid colour
-                    </button>
-                    <button
-                      type="button"
-                      disabled
-                      title="Image background upload coming soon"
-                      className="rounded-lg py-1.5 text-zinc-400 opacity-60 cursor-not-allowed flex flex-col items-center justify-center leading-tight"
-                    >
-                      <span>Image</span>
-                      <span className="text-[9px] font-normal">coming soon</span>
-                    </button>
-                  </div>
-
-                  {backdropMode === "color" && (
-                    <div className="flex flex-wrap items-center gap-2">
-                      {COLOR_SWATCHES.map((c) => (
-                        <button
-                          key={c}
-                          type="button"
-                          onClick={() => setBgColor(c)}
-                          aria-label={`Set background color ${c}`}
-                          className={`h-7 w-7 rounded-full border transition-transform ${
-                            bgColor === c
-                              ? "border-violet-500 ring-2 ring-violet-500/40 scale-110"
-                              : "border-zinc-300 dark:border-zinc-700"
-                          }`}
-                          style={{ backgroundColor: c }}
-                        />
-                      ))}
-                      <input
-                        type="color"
-                        value={bgColor}
-                        onChange={(e) => setBgColor(e.target.value)}
-                        title="Custom colour"
-                        className="h-7 w-9 cursor-pointer rounded border border-zinc-300 dark:border-zinc-700 bg-transparent"
-                      />
-                    </div>
-                  )}
-                </div>
-              )}
-
               {/* Photo Type Presets */}
               <div>
                 <label className="block text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400 mb-2">
@@ -2176,6 +2269,13 @@ export function BackgroundRemoverStudio() {
                 </div>
               )}
 
+              {/* Background Section (near download buttons) */}
+              {resultUrl && (
+                <div className="border-t border-zinc-200 dark:border-zinc-800 pt-4">
+                  {renderBackgroundControl()}
+                </div>
+              )}
+
               {/* Export Section */}
               {resultUrl && (
                 <div className="border-t border-zinc-200 dark:border-zinc-800 pt-4 space-y-3">
@@ -2271,26 +2371,85 @@ export function BackgroundRemoverStudio() {
                   )}
 
                   <div className="flex flex-col gap-2">
-                    <button
-                      type="button"
-                      onClick={handleDownload}
-                      disabled={isDownloadingBg}
-                      className="w-full flex items-center justify-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition-colors disabled:opacity-50"
-                    >
-                      {isDownloadingBg ? (
-                        <>
-                          <Loader2 className="h-4 w-4 animate-spin" />
-                          Compositing JPG...
-                        </>
-                      ) : (
-                        <>
-                          <Download className="h-4 w-4" />
-                          {exportFormat === "png" && backdropMode === "transparent"
-                            ? "Download Transparent PNG"
-                            : `Download ${exportFormat.toUpperCase()}`}
-                        </>
-                      )}
-                    </button>
+                    {backdropMode === "transparent" ? (
+                      <button
+                        type="button"
+                        onClick={() => void handleDownload(exportFormat)}
+                        disabled={isDownloadingBg}
+                        className="w-full flex items-center justify-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition-colors disabled:opacity-50"
+                      >
+                        {isDownloadingBg ? (
+                          <>
+                            <Loader2 className="h-4 w-4 animate-spin" />
+                            Compositing on server...
+                          </>
+                        ) : (
+                          <>
+                            <Download className="h-4 w-4" />
+                            {exportFormat === "png"
+                              ? "Download Transparent PNG"
+                              : `Download ${exportFormat.toUpperCase()}`}
+                          </>
+                        )}
+                      </button>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => void handleDownload("png_flat")}
+                          disabled={isDownloadingBg}
+                          className="w-full flex items-center justify-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition-colors disabled:opacity-50"
+                        >
+                          {isDownloadingBg ? (
+                            <>
+                              <Loader2 className="h-4 w-4 animate-spin" />
+                              Compositing on server...
+                            </>
+                          ) : (
+                            <>
+                              <Download className="h-4 w-4" />
+                              Download PNG (flat)
+                            </>
+                          )}
+                        </button>
+
+                        {stageFeatures.formats.includes("jpg") ? (
+                          <button
+                            type="button"
+                            onClick={() => void handleDownload("jpg")}
+                            disabled={isDownloadingBg}
+                            className="w-full flex items-center justify-center gap-2 rounded-xl border border-emerald-500/40 bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/30 dark:hover:bg-emerald-950/50 px-4 py-2 text-xs font-semibold text-emerald-700 dark:text-emerald-300 transition-colors disabled:opacity-50"
+                          >
+                            <Download className="h-3.5 w-3.5" />
+                            Download JPEG
+                          </button>
+                        ) : (() => {
+                          const req = findUpgradeStageForFormat("jpg");
+                          return (
+                            <button
+                              type="button"
+                              onClick={() => setTier(req.id)}
+                              className="w-full flex items-center justify-center gap-1.5 rounded-xl border border-amber-300/70 bg-amber-50 px-3 py-2 text-xs font-medium text-amber-800 hover:bg-amber-100 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-300"
+                            >
+                              <Lock className="h-3.5 w-3.5" />
+                              Download JPEG — Available in {req.name}
+                            </button>
+                          );
+                        })()}
+
+                        {(exportFormat === "webp" || exportFormat === "tiff") && (
+                          <button
+                            type="button"
+                            onClick={() => void handleDownload(exportFormat)}
+                            disabled={isDownloadingBg}
+                            className="w-full flex items-center justify-center gap-2 rounded-xl border border-zinc-200 dark:border-zinc-700 px-4 py-2 text-xs font-semibold hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors disabled:opacity-50"
+                          >
+                            <Download className="h-3.5 w-3.5" />
+                            Download {exportFormat.toUpperCase()}
+                          </button>
+                        )}
+                      </>
+                    )}
 
                     <div className="space-y-1">
                       <button

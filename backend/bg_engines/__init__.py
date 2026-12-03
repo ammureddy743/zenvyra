@@ -34,7 +34,7 @@ from .engines import ENGINES, EngineUnavailable
 from .stages import STAGE_BY_ID, STAGES, normalize_format
 
 Tier = Literal["quick", "balanced", "portrait", "pro", "ultra"]
-ExportFormat = Literal["png", "jpg", "jpeg", "webp", "tiff", "mask"]
+ExportFormat = Literal["png", "png_flat", "jpg", "jpeg", "webp", "tiff", "mask"]
 
 STRIP_ROWS = 1024
 TIER_WORK_SIDE: dict[str, int] = {
@@ -142,8 +142,12 @@ def _composite_strips_u8(
         if edge.any():
             clean_strip = upsample_rgb_strip(clean_rgb, width, height, y0, y1)
             orig_f32 = strip_orig_u8.astype(np.float32) / 255.0
-            w_clean = np.where(edge, np.clip((0.97 - fg_a) / 0.12, 0.0, 1.0), 0.0).astype(np.float32)
-            strip_rgb_f32: np.ndarray | None = (1.0 - w_clean[..., None]) * orig_f32 + w_clean[..., None] * clean_strip
+            if composite_bg:
+                # Flat solid-colour compositing: use colour-cleaned RGB across the full edge band (0.01 < alpha < 0.97)
+                strip_rgb_f32: np.ndarray | None = np.where(edge[..., None], clean_strip, orig_f32)
+            else:
+                w_clean = np.where(edge, np.clip((0.97 - fg_a) / 0.12, 0.0, 1.0), 0.0).astype(np.float32)
+                strip_rgb_f32 = (1.0 - w_clean[..., None]) * orig_f32 + w_clean[..., None] * clean_strip
         elif bg is not None or sh_a is not None:
             strip_rgb_f32 = strip_orig_u8.astype(np.float32) / 255.0
         else:
@@ -294,7 +298,9 @@ def process_background_removal(
                 out_u8 = np.clip(np.rint(alpha * 255.0), 0, 255).astype(np.uint8)
                 do_composite = False
             else:
-                if composite_bg is not None:
+                if norm_fmt == "png_flat":
+                    do_composite = True
+                elif composite_bg is not None:
                     do_composite = composite_bg
                 elif norm_fmt == "jpg":
                     do_composite = True

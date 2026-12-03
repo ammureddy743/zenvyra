@@ -423,3 +423,43 @@ def test_hair_detail_blend_between_mask_and_refined(monkeypatch: pytest.MonkeyPa
     assert np.allclose(out_0, raw_mask, atol=1e-5)
     assert np.allclose(out_50, 0.5 * raw_mask + 0.5 * refined, atol=1e-5)
     assert np.allclose(out_100, refined, atol=1e-5)
+
+
+def test_png_flat_solid_color_composite_and_hex_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    raw_bytes, subject = _make_synthetic_png(200, 150)
+    orig_rgb = np.asarray(Image.open(io.BytesIO(raw_bytes)).convert("RGB"))
+    _install_fake_segment(monkeypatch, subject)
+    monkeypatch.setattr(bg_engines, "available_ram_gb", lambda: 8.0)
+
+    client = TestClient(app)
+    resp = client.post(
+        "/api/v1/remove-background",
+        files={"file": ("photo.png", raw_bytes, "image/png")},
+        data={"tier": "pro", "export_format": "png_flat", "bg_color": "#ff0000"},
+    )
+    assert resp.status_code == 200
+    assert resp.headers["content-type"] == "image/png"
+    out_img = Image.open(io.BytesIO(resp.content))
+    assert out_img.format == "PNG"
+    assert out_img.mode == "RGB"
+    assert out_img.size == (200, 150)
+
+    out_arr = np.asarray(out_img)
+    # Clearly background pixel (alpha == 0 in mocked mask) is exact (255, 0, 0)
+    assert tuple(int(c) for c in out_arr[0, 0]) == (255, 0, 0)
+    # Clearly subject center pixel preserves original pixel colour
+    assert tuple(int(c) for c in out_arr[75, 100]) == tuple(int(c) for c in orig_rgb[75, 100])
+
+    # Invalid bg_color returns HTTP 400
+    bad_hex = client.post(
+        "/api/v1/remove-background",
+        files={"file": ("photo.png", raw_bytes, "image/png")},
+        data={"tier": "pro", "export_format": "png_flat", "bg_color": "red"},
+    )
+    assert bad_hex.status_code == 400
+    bad_short = client.post(
+        "/api/v1/remove-background",
+        files={"file": ("photo.png", raw_bytes, "image/png")},
+        data={"tier": "pro", "export_format": "png_flat", "bg_color": "#fff"},
+    )
+    assert bad_short.status_code == 400

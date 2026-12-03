@@ -1,4 +1,5 @@
 import logging
+import re
 from typing import Literal, cast
 
 from fastapi import APIRouter, File, Form, HTTPException, Response, UploadFile
@@ -47,6 +48,10 @@ _TIER_LOOKUP: dict[str, Tier] = {
 }
 
 
+_BG_HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+_VALID_FORMATS = {"png", "png_flat", "jpg", "webp", "tiff", "mask"}
+
+
 def _resolve_tier(tier: str | None, model: str | None) -> Tier:
     raw = (tier if tier is not None and tier.strip() else model)
     if raw is None or not raw.strip():
@@ -92,10 +97,26 @@ async def remove_background(
     features = stage["features"]
     norm_fmt = normalize_format(export_format)
 
+    if not _BG_HEX_RE.match(bg_color):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid bg_color. Expected a 6-digit hex color like #ffffff.",
+        )
+
+    if norm_fmt not in _VALID_FORMATS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported export_format {export_format!r}. Use png, png_flat, jpeg, webp, tiff, or mask.",
+        )
+
     if norm_fmt == "mask":
         if not features["mask_export"]:
             need = lowest_stage_for_feature("mask_export", resolved_tier)
             raise HTTPException(status_code=400, detail=f"Feature Mask export needs {need}.")
+    elif norm_fmt == "png_flat":
+        if not features["solid_bg"] or "png" not in features["formats"]:
+            need = lowest_stage_for_feature("solid_bg", resolved_tier)
+            raise HTTPException(status_code=400, detail=f"Feature Solid background PNG needs {need}.")
     elif norm_fmt not in features["formats"]:
         need = lowest_stage_for_format(norm_fmt, resolved_tier)
         raise HTTPException(
