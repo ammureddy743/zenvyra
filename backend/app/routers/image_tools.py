@@ -6,7 +6,7 @@ from fastapi import APIRouter, File, Form, HTTPException, Response, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from PIL import UnidentifiedImageError
 
-from bg_engines import ExportFormat, Tier, UI_TO_TIER, process_background_removal
+from bg_engines import EngineBusyError, ExportFormat, Tier, UI_TO_TIER, process_background_removal
 from bg_engines.stages import (
     STAGE_BY_ID,
     lowest_stage_for_feature,
@@ -168,6 +168,8 @@ async def remove_background(
             keep_icc=keep_icc,
             composite_bg=composite_bg,
         )
+    except EngineBusyError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
     except UnidentifiedImageError:
         raise HTTPException(
             status_code=400,
@@ -200,11 +202,11 @@ async def remove_background(
 async def upscale_image(
     file: UploadFile = File(...),
     scale: int = Form(2),
-    sharpen: float = Form(0.4),
+    sharpen: float = Form(0.3),
     denoise: float = Form(0.0),
-    fidelity: float = Form(70.0),
+    fidelity: float = Form(85.0),
     face_enhance: bool = Form(True),
-    face_strength: float = Form(40.0),
+    face_strength: float = Form(30.0),
     keep_grain: bool = Form(True),
     export_format: Literal["png", "jpeg"] = Form("png"),
 ):

@@ -75,6 +75,10 @@ UI_TO_TIER: dict[str, Tier] = {
 }
 
 
+class EngineBusyError(RuntimeError):
+    """Raised when another background removal job is holding the worker lock."""
+
+
 @dataclass
 class BgRemovalResult:
     image_bytes: bytes
@@ -240,162 +244,166 @@ def process_background_removal(
     img = ImageOps.exif_transpose(orig_pil).convert("RGB")
     warning = None
     used = tier
-    with _LOCK:
-        try:
-            ram = available_ram_gb()
-            max_out = _max_output_side(ram, stage_max_px=stage_max_px)
-            if max(img.size) > max_out:
-                img.thumbnail((max_out, max_out), Image.Resampling.LANCZOS)
-            width, height = img.size
+    if not _LOCK.acquire(timeout=20.0):
+        raise EngineBusyError(
+            "Background removal service is busy with another image. Please retry in a few seconds."
+        )
+    try:
+        ram = available_ram_gb()
+        max_out = _max_output_side(ram, stage_max_px=stage_max_px)
+        if max(img.size) > max_out:
+            img.thumbnail((max_out, max_out), Image.Resampling.LANCZOS)
+        width, height = img.size
 
-            work_cache: dict[int, Image.Image] = {}
+        work_cache: dict[int, Image.Image] = {}
 
-            def get_work_img(t_id: str) -> Image.Image:
-                target_side = min(max(width, height), TIER_WORK_SIDE[t_id])
-                if target_side >= max(width, height):
-                    return img
-                if target_side not in work_cache:
-                    w_copy = img.copy()
-                    w_copy.thumbnail((target_side, target_side), Image.Resampling.LANCZOS)
-                    work_cache[target_side] = w_copy
-                return work_cache[target_side]
+        def get_work_img(t_id: str) -> Image.Image:
+            target_side = min(max(width, height), TIER_WORK_SIDE[t_id])
+            if target_side >= max(width, height):
+                return img
+            if target_side not in work_cache:
+                w_copy = img.copy()
+                w_copy.thumbnail((target_side, target_side), Image.Resampling.LANCZOS)
+                work_cache[target_side] = w_copy
+            return work_cache[target_side]
 
-            def postprocess_work(e_out: EngineOutput, r_mask: np.ndarray | None, t_id: str) -> np.ndarray:
-                rw = e_out.alpha
-                if STAGE_BY_ID[t_id]["features"]["hair_detail"] and r_mask is not None:
-                    rw = blend_hair_detail(r_mask, rw, hair_detail)
-                return safe_step(
-                    "remove_bg_text",
-                    rw,
-                    lambda a: remove_background_text(a, e_out.log),
-                    0.45,
-                    e_out.log,
-                )
-
-            out: EngineOutput | None = None
-            raw_mask: np.ndarray | None = None
-            work_img = img
-            work_side_used = max(width, height)
-            while out is None:
-                engine = ENGINES[used]
-                try:
-                    engine.check_resources(ram)
-                    work_img = get_work_img(used)
-                    work_side_used = max(work_img.size)
-                    out, raw_mask = _run_with_captured_mask(engine, work_img)
-                except (EngineUnavailable, MemoryError) as exc:
-                    if engine.fallback is None:
-                        if used != "quick":
-                            used_prev, used = used, "quick"
-                            warning = f"{used_prev} unavailable ({exc}); used quick."
-                            continue
-                        raise
-                    warning = f"{used} unavailable ({exc}); used {engine.fallback}."
-                    used = engine.fallback
-
-            refined_work = postprocess_work(out, raw_mask, used)
-            out_rgb_work = resize_f32(out.rgb, work_img.size[::-1]) if out.rgb.shape[:2] != (work_img.height, work_img.width) else out.rgb
-            first_mask = raw_mask if raw_mask is not None else out.alpha
-            score = score_result(out_rgb_work, refined_work, first_mask, analyze(out_rgb_work, first_mask))
-            out.log.append(f"score: {score}")
-
-            if not score["ok"] and used in _NEXT_TIER:
-                next_tier = _NEXT_TIER[used]
-                next_engine = ENGINES[next_tier]
-                try:
-                    next_engine.check_resources(ram)
-                    retry_img = get_work_img(next_tier)
-                    retry_out, retry_mask = _run_with_captured_mask(next_engine, retry_img)
-                    retry_refined = postprocess_work(retry_out, retry_mask, next_tier)
-                    retry_rgb = (
-                        resize_f32(retry_out.rgb, retry_img.size[::-1])
-                        if retry_out.rgb.shape[:2] != (retry_img.height, retry_img.width)
-                        else retry_out.rgb
-                    )
-                    retry_first = retry_mask if retry_mask is not None else retry_out.alpha
-                    retry_score = score_result(
-                        retry_rgb, retry_refined, retry_first, analyze(retry_rgb, retry_first)
-                    )
-                    retry_out.log.append(f"score: {retry_score}")
-                    if _score_rank(retry_score) >= _score_rank(score):
-                        prev_used = used
-                        used = next_tier
-                        out = retry_out
-                        raw_mask = retry_mask
-                        refined_work = retry_refined
-                        work_side_used = max(retry_img.size)
-                        out.log.append(f"retry: {prev_used}->{next_tier} kept {next_tier} ({score} -> {retry_score})")
-                        score = retry_score
-                    else:
-                        out.log.append(f"retry: {used}->{next_tier} kept {used} ({score} >= {retry_score})")
-                except (EngineUnavailable, MemoryError) as exc:
-                    out.log.append(f"retry: {used}->{next_tier} skipped ({exc})")
-
-            if not score["ok"]:
-                q_msg = (
-                    f"Quality check flagged potential edge/fragment issues on {used} "
-                    f"(fragments={score['fragment_count']}, fringe={score['fringe_score']:.2f}, halo={score['halo_score']:.2f})."
-                )
-                warning = f"{warning} {q_msg}".strip() if warning else q_msg
-
-            work_cache.clear()
-
-            img_u8 = np.asarray(img, dtype=np.uint8)
-            alpha_full = resize_f32(refined_work, (width, height))
-            scale_ratio = max(width, height) / float(max(1, work_side_used))
-            gf_radius = max(3, min(8, round(4.0 * scale_ratio)))
-            alpha_refined = refine_alpha_guided_strips(
-                img_u8, alpha_full, radius=gf_radius, eps=1.5e-4, strip_rows=STRIP_ROWS
-            )
-            alpha = finalize_edges(alpha_refined, feather, smooth, shift_edge)
-            clean_rgb = out.rgb
-
-            if ecommerce:
-                img_u8, alpha, clean_rgb = frame_ecommerce_square(
-                    img_u8,
-                    alpha,
-                    clean_rgb,
-                    size=ecommerce_size,
-                    padding_percent=ecommerce_padding,
-                )
-                height, width = alpha.shape
-
-            shadow_alpha = (
-                compute_drop_shadow_alpha(
-                    alpha,
-                    opacity=shadow_opacity,
-                    blur=shadow_blur,
-                    offset_y=shadow_offset_y,
-                )
-                if drop_shadow
-                else None
+        def postprocess_work(e_out: EngineOutput, r_mask: np.ndarray | None, t_id: str) -> np.ndarray:
+            rw = e_out.alpha
+            if STAGE_BY_ID[t_id]["features"]["hair_detail"] and r_mask is not None:
+                rw = blend_hair_detail(r_mask, rw, hair_detail)
+            return safe_step(
+                "remove_bg_text",
+                rw,
+                lambda a: remove_background_text(a, e_out.log),
+                0.45,
+                e_out.log,
             )
 
-            eff_bg_color = ecommerce_bg if (ecommerce and ecommerce_bg) else bg_color
-            if norm_fmt == "mask":
-                out_u8 = np.clip(np.rint(alpha * 255.0), 0, 255).astype(np.uint8)
-                do_composite = False
-            else:
-                if norm_fmt == "png_flat":
-                    do_composite = True
-                elif composite_bg is not None:
-                    do_composite = composite_bg
-                elif norm_fmt == "jpg":
-                    do_composite = True
-                elif ecommerce and eff_bg_color.lower() != "transparent":
-                    do_composite = True
+        out: EngineOutput | None = None
+        raw_mask: np.ndarray | None = None
+        work_img = img
+        work_side_used = max(width, height)
+        while out is None:
+            engine = ENGINES[used]
+            try:
+                engine.check_resources(ram)
+                work_img = get_work_img(used)
+                work_side_used = max(work_img.size)
+                out, raw_mask = _run_with_captured_mask(engine, work_img)
+            except (EngineUnavailable, MemoryError) as exc:
+                if engine.fallback is None:
+                    if used != "quick":
+                        used_prev, used = used, "quick"
+                        warning = f"{used_prev} unavailable ({exc}); used quick."
+                        continue
+                    raise
+                warning = f"{used} unavailable ({exc}); used {engine.fallback}."
+                used = engine.fallback
+
+        refined_work = postprocess_work(out, raw_mask, used)
+        out_rgb_work = resize_f32(out.rgb, work_img.size[::-1]) if out.rgb.shape[:2] != (work_img.height, work_img.width) else out.rgb
+        first_mask = raw_mask if raw_mask is not None else out.alpha
+        score = score_result(out_rgb_work, refined_work, first_mask, analyze(out_rgb_work, first_mask))
+        out.log.append(f"score: {score}")
+
+        if not score["ok"] and used in _NEXT_TIER:
+            next_tier = _NEXT_TIER[used]
+            next_engine = ENGINES[next_tier]
+            try:
+                next_engine.check_resources(ram)
+                retry_img = get_work_img(next_tier)
+                retry_out, retry_mask = _run_with_captured_mask(next_engine, retry_img)
+                retry_refined = postprocess_work(retry_out, retry_mask, next_tier)
+                retry_rgb = (
+                    resize_f32(retry_out.rgb, retry_img.size[::-1])
+                    if retry_out.rgb.shape[:2] != (retry_img.height, retry_img.width)
+                    else retry_out.rgb
+                )
+                retry_first = retry_mask if retry_mask is not None else retry_out.alpha
+                retry_score = score_result(
+                    retry_rgb, retry_refined, retry_first, analyze(retry_rgb, retry_first)
+                )
+                retry_out.log.append(f"score: {retry_score}")
+                if _score_rank(retry_score) >= _score_rank(score):
+                    prev_used = used
+                    used = next_tier
+                    out = retry_out
+                    raw_mask = retry_mask
+                    refined_work = retry_refined
+                    work_side_used = max(retry_img.size)
+                    out.log.append(f"retry: {prev_used}->{next_tier} kept {next_tier} ({score} -> {retry_score})")
+                    score = retry_score
                 else:
-                    do_composite = False
-                out_u8 = _composite_strips_u8(
-                    img_u8,
-                    alpha,
-                    clean_rgb,
-                    composite_bg=do_composite,
-                    bg_color=eff_bg_color,
-                    shadow_alpha=shadow_alpha,
-                )
-        finally:
-            free_memory()
+                    out.log.append(f"retry: {used}->{next_tier} kept {used} ({score} >= {retry_score})")
+            except (EngineUnavailable, MemoryError) as exc:
+                out.log.append(f"retry: {used}->{next_tier} skipped ({exc})")
+
+        if not score["ok"]:
+            q_msg = (
+                f"Quality check flagged potential edge/fragment issues on {used} "
+                f"(fragments={score['fragment_count']}, fringe={score['fringe_score']:.2f}, halo={score['halo_score']:.2f})."
+            )
+            warning = f"{warning} {q_msg}".strip() if warning else q_msg
+
+        work_cache.clear()
+
+        img_u8 = np.asarray(img, dtype=np.uint8)
+        alpha_full = resize_f32(refined_work, (width, height))
+        scale_ratio = max(width, height) / float(max(1, work_side_used))
+        gf_radius = max(3, min(8, round(4.0 * scale_ratio)))
+        alpha_refined = refine_alpha_guided_strips(
+            img_u8, alpha_full, radius=gf_radius, eps=1.5e-4, strip_rows=STRIP_ROWS
+        )
+        alpha = finalize_edges(alpha_refined, feather, smooth, shift_edge)
+        clean_rgb = out.rgb
+
+        if ecommerce:
+            img_u8, alpha, clean_rgb = frame_ecommerce_square(
+                img_u8,
+                alpha,
+                clean_rgb,
+                size=ecommerce_size,
+                padding_percent=ecommerce_padding,
+            )
+            height, width = alpha.shape
+
+        shadow_alpha = (
+            compute_drop_shadow_alpha(
+                alpha,
+                opacity=shadow_opacity,
+                blur=shadow_blur,
+                offset_y=shadow_offset_y,
+            )
+            if drop_shadow
+            else None
+        )
+
+        eff_bg_color = ecommerce_bg if (ecommerce and ecommerce_bg) else bg_color
+        if norm_fmt == "mask":
+            out_u8 = np.clip(np.rint(alpha * 255.0), 0, 255).astype(np.uint8)
+            do_composite = False
+        else:
+            if norm_fmt == "png_flat":
+                do_composite = True
+            elif composite_bg is not None:
+                do_composite = composite_bg
+            elif norm_fmt == "jpg":
+                do_composite = True
+            elif ecommerce and eff_bg_color.lower() != "transparent":
+                do_composite = True
+            else:
+                do_composite = False
+            out_u8 = _composite_strips_u8(
+                img_u8,
+                alpha,
+                clean_rgb,
+                composite_bg=do_composite,
+                bg_color=eff_bg_color,
+                shadow_alpha=shadow_alpha,
+            )
+    finally:
+        free_memory()
+        _LOCK.release()
 
     buf = BytesIO()
     icc_kwargs = {"icc_profile": icc_profile} if icc_profile else {}

@@ -16,8 +16,9 @@ def _session(name: str):
         from rembg import new_session
 
         opts = ort.SessionOptions()
-        opts.intra_op_num_threads = 2
+        opts.intra_op_num_threads = 0
         opts.inter_op_num_threads = 1
+        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         opts.enable_cpu_mem_arena = False
         opts.enable_mem_pattern = False
         _SESSIONS[name] = new_session(name, sess_options=opts)

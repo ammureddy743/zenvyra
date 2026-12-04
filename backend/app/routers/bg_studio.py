@@ -31,11 +31,13 @@ def _suggest_stage_sync(raw_bytes: bytes) -> dict[str, str]:
         thumb = ImageOps.exif_transpose(Image.open(BytesIO(raw_bytes))).convert("RGB")
         thumb.thumbnail((512, 512), Image.Resampling.LANCZOS)
 
-        with _LOCK:
-            try:
-                out = ENGINES["quick"].run(thumb)
-            finally:
-                free_memory()
+        if not _LOCK.acquire(timeout=5.0):
+            return {"suggested_tier": "pro", "reason": "default studio quality"}
+        try:
+            out = ENGINES["quick"].run(thumb)
+        finally:
+            free_memory()
+            _LOCK.release()
 
         alpha = out.alpha
         subj = alpha > 0.5

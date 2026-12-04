@@ -519,12 +519,12 @@ def _convert_icc_to_srgb_at_end(
 def process_upscale(
     raw_bytes: bytes,
     scale: Literal[2, 4] = 2,
-    sharpen: float = 0.4,
+    sharpen: float = 0.3,
     denoise: float = 0.0,
     export_format: ExportFormat = "png",
-    fidelity: float = 70.0,
+    fidelity: float = 85.0,
     face_enhance: bool = True,
-    face_strength: float = 40.0,
+    face_strength: float = 30.0,
     keep_grain: bool = True,
     sr_tile_fn: Callable[[np.ndarray], np.ndarray] | None = None,
     face_detect_fn: Callable[[np.ndarray], list[tuple[int, int, int, int]]] | None = None,
@@ -538,7 +538,13 @@ def process_upscale(
         try:
             opened = Image.open(BytesIO(raw_bytes))
             input_icc = opened.info.get("icc_profile")
+            input_exif = opened.getexif()
             original = ImageOps.exif_transpose(opened)
+            # Pixel data is physically rotated below, so keep EXIF metadata with
+            # a neutral orientation tag to prevent viewers rotating it twice.
+            if 274 in input_exif:
+                input_exif[274] = 1
+            output_exif = input_exif.tobytes() if input_exif else None
             if original is not opened:
                 opened.close()
             del opened
@@ -593,23 +599,16 @@ def process_upscale(
                     working_f = _apply_nlm_denoise(working_f, effective_denoise)
 
             # Always run 4x Real-ESRGAN in tiles, then Lanczos-downscale for 2x.
-            if fidelity >= 100.0 and not (face_enhance and face_strength > 0):
+            ai_4x = upscale_4x_tiled(working_f, tile_fn=sr_tile_fn)
+            if scale == 2:
                 ai_f = np.clip(
-                    cv2.resize(working_f, (target_w, target_h), interpolation=cv2.INTER_CUBIC),
+                    cv2.resize(ai_4x, (target_w, target_h), interpolation=cv2.INTER_LANCZOS4),
                     0.0,
                     1.0,
                 ).astype(np.float32)
+                del ai_4x
             else:
-                ai_4x = upscale_4x_tiled(working_f, tile_fn=sr_tile_fn)
-                if scale == 2:
-                    ai_f = np.clip(
-                        cv2.resize(ai_4x, (target_w, target_h), interpolation=cv2.INTER_LANCZOS4),
-                        0.0,
-                        1.0,
-                    ).astype(np.float32)
-                    del ai_4x
-                else:
-                    ai_f = ai_4x
+                ai_f = ai_4x
 
             # Free SR session before loading face detector / GFPGAN.
             if sr_tile_fn is None:
@@ -626,8 +625,9 @@ def process_upscale(
                 if face_restore_fn is None:
                     free_upscale_models()
 
-            # Blend high-frequency AI detail with Lanczos low-frequency & bicubic reference.
-            blended_f = apply_fidelity_blend(working_f, ai_f, fidelity=fidelity)
+            # Keep source tones from the untouched original; denoise only informs
+            # the AI pass and must not replace the low-frequency reference.
+            blended_f = apply_fidelity_blend(src_f, ai_f, fidelity=fidelity)
             del ai_f
             if working_f is not src_f:
                 del working_f
@@ -678,6 +678,7 @@ def process_upscale(
                     subsampling=0,
                     progressive=False,
                     icc_profile=out_icc,
+                    exif=output_exif or b"",
                 )
                 content_type = "image/jpeg"
             else:
@@ -686,6 +687,7 @@ def process_upscale(
                     format="PNG",
                     compress_level=3,
                     icc_profile=out_icc,
+                    exif=output_exif or b"",
                 )
                 content_type = "image/png"
 

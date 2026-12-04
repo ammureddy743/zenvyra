@@ -50,10 +50,12 @@ def available_ram_gb() -> float:
             ("/sys/fs/cgroup/memory/memory.limit_in_bytes", "/sys/fs/cgroup/memory/memory.usage_in_bytes"),
         ):
             if os.path.exists(lim) and os.path.exists(use):
-                raw = open(lim).read().strip()
-                if raw.isdigit() and int(raw) < (1 << 50):
-                    avail = min(avail, (int(raw) - int(open(use).read().strip())) / 1024 ** 3)
-                break
+                with open(lim) as f_lim, open(use) as f_use:
+                    raw = f_lim.read().strip()
+                    used_raw = f_use.read().strip()
+                if raw.isdigit() and used_raw.isdigit() and int(raw) < (1 << 50):
+                    avail = min(avail, (int(raw) - int(used_raw)) / 1024 ** 3)
+                    break
     except Exception:
         pass
     return avail

@@ -15,6 +15,18 @@ export function warmBackendHealth(): void {
   fetch(`${API_BASE}/health`, { cache: "no-store" }).catch(() => {});
 }
 
+async function checkBackendHealthOnce(timeoutMs = 5_000): Promise<boolean> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  return fetch(`${API_BASE}/health`, {
+    cache: "no-store",
+    signal: controller.signal,
+  })
+    .then((res) => res.ok)
+    .catch(() => false)
+    .finally(() => clearTimeout(timeout));
+}
+
 // Render's free instances can take close to a minute to wake. Poll for up to
 // 90 seconds so a normal cold start doesn't look like a permanently broken API.
 async function waitForBackendHealth(timeoutMs = 90_000): Promise<boolean> {
@@ -22,17 +34,7 @@ async function waitForBackendHealth(timeoutMs = 90_000): Promise<boolean> {
   let delayMs = 2_000;
 
   while (Date.now() < deadline) {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 5_000);
-    const ok = await fetch(`${API_BASE}/health`, {
-      cache: "no-store",
-      signal: controller.signal,
-    })
-      .then((res) => res.ok)
-      .catch(() => false)
-      .finally(() => clearTimeout(timeout));
-
-    if (ok) return true;
+    if (await checkBackendHealthOnce(5_000)) return true;
     await sleep(Math.min(delayMs, Math.max(0, deadline - Date.now())));
     delayMs = Math.min(Math.round(delayMs * 1.4), 6_000);
   }
@@ -60,7 +62,27 @@ export async function fetchWithBackendWakeup(
   const url = `${API_BASE}${path}`;
   let response = await fetch(url, init).catch(() => null);
 
+  // If our API returned JSON 503 (e.g. worker busy), pass it through directly.
+  if (
+    response?.status === 503 &&
+    response.headers.get("content-type")?.includes("application/json")
+  ) {
+    return response;
+  }
+
   if (!response || response.status === 502 || response.status === 503) {
+    const alreadyAwake = await checkBackendHealthOnce(4_000);
+    if (alreadyAwake) {
+      if (!response) {
+        throw new Error(
+          "The AI server is online, but this request timed out or overloaded the worker. Please try a lighter mode (Standard or Proof) or a smaller image."
+        );
+      }
+      throw new Error(
+        "The AI server is busy or temporarily overloaded. Please wait a moment and try again."
+      );
+    }
+
     const serverUp = await waitForBackendHealth();
     if (serverUp) response = await fetch(url, init).catch(() => null);
   }
@@ -72,6 +94,9 @@ export async function fetchWithBackendWakeup(
   }
 
   if (response.status === 502 || response.status === 503) {
+    if (response.headers.get("content-type")?.includes("application/json")) {
+      return response;
+    }
     throw new Error(
       "The AI service is starting but is not ready yet. Please try again in a minute."
     );

@@ -101,6 +101,29 @@ def test_icc_profile_kept_and_srgb_embedded() -> None:
     assert out_jpeg.info.get("progression") is None
 
 
+def test_exif_orientation_applied_and_metadata_preserved() -> None:
+    img = Image.new("RGB", (80, 60), (90, 120, 150))
+    exif = img.getexif()
+    exif[274] = 6
+    exif[315] = "Zenvyra test"
+    raw_buf = io.BytesIO()
+    img.save(raw_buf, format="JPEG", exif=exif)
+
+    result = process_upscale(
+        raw_buf.getvalue(),
+        scale=2,
+        fidelity=85.0,
+        face_enhance=False,
+        sr_tile_fn=_bicubic_stub,
+    )
+    output = Image.open(io.BytesIO(result.image_bytes))
+
+    assert (result.width, result.height) == (120, 160)
+    output_exif = output.getexif()
+    assert output_exif.get(274) == 1
+    assert output_exif.get(315) == "Zenvyra test"
+
+
 def test_tiled_upscale_has_no_seams_compared_to_untiled() -> None:
     rng = np.random.default_rng(42)
     h, w = 130, 150
