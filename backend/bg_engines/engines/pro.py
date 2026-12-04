@@ -12,6 +12,36 @@ from .base import Engine, EngineOutput
 from ..runtime import timed
 
 
+def _preview_has_face(preview: Image.Image, person_mask: np.ndarray) -> bool:
+    """Cheap 512px face signal using Haar when present and a skin-region fallback."""
+    rgb = np.asarray(preview.convert("RGB"), dtype=np.uint8)
+    try:
+        cascade_type = getattr(cv2, "CascadeClassifier", None)
+        cascade_path = getattr(getattr(cv2, "data", None), "haarcascades", "")
+        if cascade_type is not None and cascade_path:
+            detector = cascade_type(cascade_path + "haarcascade_frontalface_default.xml")
+            faces = detector.detectMultiScale(
+                cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY),
+                scaleFactor=1.15,
+                minNeighbors=4,
+                minSize=(18, 18),
+            )
+            if len(faces) > 0:
+                return True
+    except Exception:
+        pass
+
+    ycbcr = np.asarray(Image.fromarray(rgb, mode="RGB").convert("YCbCr"))
+    cb, cr = ycbcr[:, :, 1], ycbcr[:, :, 2]
+    skin = (cb >= 77) & (cb <= 127) & (cr >= 133) & (cr <= 173)
+    subject = person_mask > 0.5
+    ys = np.where(subject)[0]
+    if ys.size == 0:
+        return False
+    upper = subject & (np.arange(subject.shape[0])[:, None] <= int(ys.min() + 0.45 * (ys.max() - ys.min())))
+    return int((skin & upper).sum()) >= max(24, int(subject.sum() * 0.015))
+
+
 class ProEngine(Engine):
     """Best all-round. TWO models (general + person) are merged so large details (white hat/dress)
     are never lost, then matting + consensus + guarded cleanup."""
@@ -46,20 +76,7 @@ class ProEngine(Engine):
             )
             area_a_preview = float((a_preview > 0.5).mean())
             area_b_preview = float((b_preview > 0.5).mean())
-            face_found = False
-            try:
-                cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
-                detector = cv2.CascadeClassifier(cascade_path)
-                preview_rgb = np.asarray(preview.convert("RGB"), dtype=np.uint8)
-                faces = detector.detectMultiScale(
-                    cv2.cvtColor(preview_rgb, cv2.COLOR_RGB2GRAY),
-                    scaleFactor=1.15,
-                    minNeighbors=4,
-                    minSize=(18, 18),
-                )
-                face_found = len(faces) > 0
-            except Exception:
-                face_found = False
+            face_found = _preview_has_face(preview, b_preview)
 
             run_full_person = face_found or (
                 area_b_preview > 0 and area_a_preview < 0.60 * area_b_preview

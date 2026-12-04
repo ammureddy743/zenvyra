@@ -66,9 +66,9 @@ _CACHE_BYTES = 0
 _CACHE_LOCK = threading.Lock()
 
 
-def _cache_key(raw_bytes: bytes, tier: str, hair_detail: int) -> str:
+def _cache_key(raw_bytes: bytes, tier: str, hair_detail: int, ram_bucket: int, max_out: int) -> str:
     digest = hashlib.sha256(raw_bytes)
-    digest.update(f"|{tier}|{hair_detail}".encode())
+    digest.update(f"|{tier}|{hair_detail}|ram={ram_bucket}|max={max_out}".encode())
     return digest.hexdigest()
 
 
@@ -187,7 +187,10 @@ def _run_with_captured_mask(engine: Engine, work_img: Image.Image) -> tuple[Engi
 
     def tracking_segment(img: Image.Image, model: str, max_side: int) -> np.ndarray:
         mask = orig_segment(img, model, max_side)
-        captured.append(mask)
+        # Preview inference chooses whether to run the full person pass; only
+        # engine-resolution masks participate in union and edge cleanup.
+        if mask.shape == (work_img.height, work_img.width):
+            captured.append(mask)
         return mask
 
     models.segment = tracking_segment
@@ -348,7 +351,7 @@ def process_background_removal(
                 e_out.log,
             )
 
-        key = _cache_key(raw_bytes, tier, hair_detail)
+        key = _cache_key(raw_bytes, tier, hair_detail, int(ram), max_out)
         cache_state = timed("mask_cache_lookup", _cache_get, key)
         work_img = img
         if cache_state is not None:

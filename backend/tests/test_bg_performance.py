@@ -119,17 +119,10 @@ def test_person_model_full_resolution_skipped_without_face_or_mask_gap(monkeypat
         mask[h // 8 : 7 * h // 8, w // 4 : 3 * w // 4] = 1.0
         return mask
 
-    class NoFaceDetector:
-        def __init__(self, _path: str):
-            pass
-
-        def detectMultiScale(self, *_args, **_kwargs):
-            return ()
-
     monkeypatch.setattr(models, "segment", segment)
     monkeypatch.setattr(models, "free", lambda **_kwargs: None)
     monkeypatch.setattr(pro, "available_ram_gb", lambda: 8.0)
-    monkeypatch.setattr("cv2.CascadeClassifier", NoFaceDetector)
+    monkeypatch.setattr(pro, "_preview_has_face", lambda _preview, _mask: False)
     log: list[str] = []
 
     ProEngine().build_union(Image.new("RGB", (1200, 800), (120, 120, 120)), log)

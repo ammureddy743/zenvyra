@@ -508,10 +508,7 @@ export function BackgroundRemoverStudio() {
   }, []);
 
   useEffect(() => {
-    if (!dimensions) {
-      setEstimatedSec(null);
-      return;
-    }
+    if (!dimensions) return;
     const query = new URLSearchParams({
       width: String(dimensions.w),
       height: String(dimensions.h),

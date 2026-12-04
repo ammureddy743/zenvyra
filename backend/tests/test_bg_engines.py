@@ -678,6 +678,9 @@ def test_consensus_removes_model_a_soft_region_keeps_model_b_thick_hat(
 
     monkeypatch.setattr(models, "segment", fake_consensus_seg)
     monkeypatch.setattr("bg_engines.engines.pro.available_ram_gb", lambda: 8.0)
+    # This fixture represents a portrait; force the fast preview face gate so
+    # the full person-model mask participates in consensus.
+    monkeypatch.setattr("bg_engines.engines.pro._preview_has_face", lambda *_args: True)
 
     engine = ProEngine()
     out = engine.run(Image.fromarray(rgb, mode="RGB"))

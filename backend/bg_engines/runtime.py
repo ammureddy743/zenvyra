@@ -88,7 +88,10 @@ def timed_request(fn):
         mp = max(0.01, result.width * result.height / 1_000_000.0)
         with _speed_lock:
             for stage, seconds in timings.items():
-                if stage != "total" and seconds > 0:
+                # Parent timers contain their children (for example engine:pro
+                # contains matting and cleanup). Keep estimates based on leaf
+                # stages so historical medians do not double-count work.
+                if stage != "total" and not stage.startswith("engine:") and stage != "union" and seconds > 0:
                     values = _speed_samples.setdefault((result.tier_used, stage), [])
                     values.append(seconds / mp)
                     del values[:-30]
