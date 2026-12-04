@@ -7,7 +7,7 @@ from functools import wraps
 import statistics
 import threading
 import time
-from typing import Callable, Iterator
+from typing import Callable, Generator
 
 
 class BgProcessingCancelled(RuntimeError):
@@ -27,7 +27,7 @@ def request_runtime(
     timings: dict[str, float],
     checkpoint: Callable[[str], None] | None = None,
     cancel_check: Callable[[], bool] | None = None,
-) -> Iterator[None]:
+) -> Generator[None, None, None]:
     timing_token = _timings.set(timings)
     checkpoint_token = _checkpoint.set(checkpoint)
     cancel_token = _cancel_check.set(cancel_check)
