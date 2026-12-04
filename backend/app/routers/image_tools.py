@@ -1,10 +1,11 @@
 import logging
+from io import BytesIO
 import re
 from typing import Literal, cast
 
-from fastapi import APIRouter, File, Form, HTTPException, Response, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.concurrency import run_in_threadpool
-from PIL import UnidentifiedImageError
+from PIL import Image, ImageOps, UnidentifiedImageError
 
 from bg_engines import EngineBusyError, ExportFormat, Tier, UI_TO_TIER, process_background_removal
 from bg_engines.stages import (
@@ -19,10 +20,23 @@ from app.routers.deps import (
     read_and_validate_bg_image,
     read_and_validate_image,
 )
+from app.services.memory_guard import (
+    is_low_ram_container,
+    log_heavy_end,
+    log_heavy_start,
+    low_ram_503_response,
+)
 from app.services.object_remover import process_object_removal
 from app.services.passport_maker import PassportPreset, process_passport_photo
 from app.services.photo_restorer import process_photo_restoration
-from app.services.upscaler import UpscaleLimitError, process_upscale
+from app.services.upscale_jobs import (
+    UpscaleJobQueueFull,
+    UpscaleJobRateLimited,
+    cancel_upscale_job,
+    get_upscale_job,
+    submit_upscale_job,
+)
+from app.services.upscaler import UpscaleBusyError, UpscaleLimitError, process_upscale
 
 logger = logging.getLogger("zenvyra.api.image_tools")
 settings = get_settings()
@@ -144,7 +158,10 @@ async def remove_background(
         )
 
     raw_bytes = await read_and_validate_bg_image(file)
+    if resolved_tier in {"pro", "ultra"} and is_low_ram_container():
+        return low_ram_503_response()
     engine_fmt = cast(ExportFormat, norm_fmt)
+    log_heavy_start("remove-background", f"{len(raw_bytes)}B", resolved_tier)
 
     try:
         result = await run_in_threadpool(
@@ -189,6 +206,7 @@ async def remove_background(
     }
     if result.quality_warning:
         extra["X-Quality-Warning"] = result.quality_warning
+    log_heavy_end("remove-background", 200, result.processing_ms)
 
     return Response(
         content=result.image_bytes,
@@ -213,6 +231,9 @@ async def upscale_image(
 ):
     raw_bytes = await read_and_validate_image(file)
     safe_scale: Literal[2, 4] = 4 if scale == 4 else 2
+    if is_low_ram_container():
+        return low_ram_503_response()
+    log_heavy_start("upscale", f"{len(raw_bytes)}B", f"{safe_scale}x")
 
     try:
         result = await run_in_threadpool(
@@ -229,6 +250,8 @@ async def upscale_image(
         )
     except UpscaleLimitError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    except UpscaleBusyError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
     except UnidentifiedImageError:
         raise HTTPException(status_code=400, detail="Invalid image file.")
     except Exception as exc:
@@ -241,6 +264,114 @@ async def upscale_image(
     }
     if result.denoise_hint:
         extra["X-Denoise-Hint"] = result.denoise_hint
+    if result.quality_warning:
+        extra["X-Quality-Warning"] = result.quality_warning
+    log_heavy_end("upscale", 200, result.processing_ms)
+
+    return Response(
+        content=result.image_bytes,
+        media_type=result.content_type,
+        headers=image_response_headers(
+            result.width, result.height, result.processing_ms, extra
+        ),
+    )
+
+
+def _upscale_job_owner(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for", "").split(",", 1)[0].strip()
+    return forwarded or (request.client.host if request.client else "unknown")
+
+
+@router.post("/upscale/process")
+async def create_upscale_job(
+    request: Request,
+    file: UploadFile = File(...),
+    scale: int = Form(2),
+    sharpen: float = Form(0.3),
+    denoise: float = Form(0.0),
+    fidelity: float = Form(85.0),
+    face_enhance: bool = Form(True),
+    face_strength: float = Form(30.0),
+    keep_grain: bool = Form(True),
+    export_format: Literal["png", "jpeg"] = Form("png"),
+):
+    raw_bytes = await read_and_validate_image(file)
+    safe_scale: Literal[2, 4] = 4 if scale == 4 else 2
+    if is_low_ram_container():
+        return low_ram_503_response()
+    try:
+        with Image.open(BytesIO(raw_bytes)) as src:
+            oriented = ImageOps.exif_transpose(src)
+            in_w, in_h = oriented.size
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid image file.") from exc
+
+    target_w = in_w * safe_scale
+    target_h = in_h * safe_scale
+    requested_pixels = target_w * target_h
+    max_pixels = get_settings().bg_upscale_max_pixels
+    if requested_pixels > max_pixels:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Output size ({target_w}×{target_h}, {requested_pixels / 1_000_000:.1f} MP) "
+                f"exceeds the {max_pixels / 1_000_000:.0f} MP limit. "
+                "Please choose 2× scale or upload a smaller photo."
+            ),
+        )
+
+    params = {
+        "scale": safe_scale,
+        "sharpen": max(0.0, min(sharpen, 2.0)),
+        "denoise": max(0.0, min(denoise, 2.0)),
+        "fidelity": max(0.0, min(fidelity, 100.0)),
+        "face_enhance": face_enhance,
+        "face_strength": max(0.0, min(face_strength, 100.0)),
+        "keep_grain": keep_grain,
+        "export_format": export_format,
+    }
+    try:
+        job = submit_upscale_job(raw_bytes, params, _upscale_job_owner(request), in_w, in_h)
+    except UpscaleJobRateLimited as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+    except UpscaleJobQueueFull as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return {"job_id": job.id, "status": "queued"}
+
+
+@router.get("/upscale/jobs/{job_id}")
+async def read_upscale_job(job_id: str, request: Request):
+    job, queue_position = get_upscale_job(job_id, _upscale_job_owner(request))
+    if job is None:
+        raise HTTPException(status_code=404, detail="Upscale job not found.")
+    return job.status_dict(queue_position)
+
+
+@router.post("/upscale/jobs/{job_id}/cancel")
+async def stop_upscale_job(job_id: str, request: Request):
+    job = cancel_upscale_job(job_id, _upscale_job_owner(request))
+    if job is None:
+        raise HTTPException(status_code=404, detail="Upscale job not found.")
+    return {"job_id": job_id, "cancel_requested": True}
+
+
+@router.get("/upscale/jobs/{job_id}/result")
+async def upscale_job_result(job_id: str, request: Request):
+    job, _ = get_upscale_job(job_id, _upscale_job_owner(request))
+    if job is None:
+        raise HTTPException(status_code=404, detail="Upscale job not found.")
+    result = job.result
+    if result is None:
+        raise HTTPException(status_code=425, detail="Requested upscale result is not ready.")
+
+    extra: dict[str, str] = {
+        "X-Estimated-Noise": f"{result.estimated_noise:.5f}",
+        "X-Faces-Detected": str(result.faces_detected),
+    }
+    if result.denoise_hint:
+        extra["X-Denoise-Hint"] = result.denoise_hint
+    if result.quality_warning:
+        extra["X-Quality-Warning"] = result.quality_warning
 
     return Response(
         content=result.image_bytes,
@@ -261,6 +392,7 @@ async def remove_object(
     mask_bytes = await mask.read()
     if not mask_bytes:
         raise HTTPException(status_code=400, detail="Mask image is required.")
+    log_heavy_start("remove-object", f"{len(raw_bytes)}B", export_format)
 
     try:
         result = await run_in_threadpool(
@@ -275,6 +407,7 @@ async def remove_object(
         logger.exception("Object removal failed: %s", exc)
         raise HTTPException(status_code=500, detail="Object removal failed.")
 
+    log_heavy_end("remove-object", 200, result.processing_ms)
     return Response(
         content=result.image_bytes,
         media_type=result.content_type,
@@ -291,6 +424,7 @@ async def restore_photo(
     export_format: Literal["png", "jpeg"] = Form("png"),
 ):
     raw_bytes = await read_and_validate_image(file)
+    log_heavy_start("restore-photo", f"{len(raw_bytes)}B", f"colorize={colorize}")
 
     try:
         result = await run_in_threadpool(
@@ -307,6 +441,7 @@ async def restore_photo(
         logger.exception("Photo restoration failed: %s", exc)
         raise HTTPException(status_code=500, detail="Photo restoration failed.")
 
+    log_heavy_end("restore-photo", 200, result.processing_ms)
     return Response(
         content=result.image_bytes,
         media_type=result.content_type,
@@ -323,6 +458,7 @@ async def passport_photo(
     export_format: Literal["png", "jpeg"] = Form("png"),
 ):
     raw_bytes = await read_and_validate_image(file)
+    log_heavy_start("passport-photo", f"{len(raw_bytes)}B", preset)
 
     try:
         result = await run_in_threadpool(
@@ -339,6 +475,7 @@ async def passport_photo(
         logger.exception("Passport photo failed: %s", exc)
         raise HTTPException(status_code=500, detail="Passport photo creation failed.")
 
+    log_heavy_end("passport-photo", 200, result.processing_ms)
     return Response(
         content=result.image_bytes,
         media_type=result.content_type,

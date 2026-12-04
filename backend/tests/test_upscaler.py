@@ -237,3 +237,46 @@ def test_upscale_endpoint_returns_headers_and_image(
     assert resp.headers["X-Original-Width"] == "128"
     assert resp.headers["X-Original-Height"] == "96"
     assert resp.headers["X-Denoise-Hint"] == "Photo is clean, denoise not needed"
+
+
+def test_upscale_async_job_flow_and_low_ram_face_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time as _time
+
+    monkeypatch.setattr(upscaler, "_run_sr_tile", _bicubic_stub)
+    monkeypatch.setattr(upscaler, "_detect_faces", lambda _rgb: [(10, 10, 40, 40)])
+    monkeypatch.setattr(upscaler, "available_ram_gb", lambda: 0.4)
+
+    client = TestClient(app)
+    raw = _make_photo_bytes(80, 60, mode="RGB", fmt="JPEG")
+    create_resp = client.post(
+        "/api/v1/upscale/process",
+        files={"file": ("portrait.jpg", raw, "image/jpeg")},
+        data={
+            "scale": "2",
+            "fidelity": "85",
+            "sharpen": "0.3",
+            "face_enhance": "true",
+            "face_strength": "30",
+            "export_format": "jpeg",
+        },
+    )
+    assert create_resp.status_code == 200
+    job_id = create_resp.json()["job_id"]
+
+    status = None
+    for _ in range(50):
+        poll = client.get(f"/api/v1/upscale/jobs/{job_id}")
+        assert poll.status_code == 200
+        status = poll.json()
+        if status["status"] in {"complete", "error", "cancelled"}:
+            break
+        _time.sleep(0.05)
+
+    assert status is not None and status["status"] == "complete"
+    result_resp = client.get(f"/api/v1/upscale/jobs/{job_id}/result")
+    assert result_resp.status_code == 200
+    assert result_resp.headers["X-Original-Width"] == "160"
+    assert result_resp.headers["X-Original-Height"] == "120"
+    assert "0.9 gb" in result_resp.headers.get("X-Quality-Warning", "").lower()

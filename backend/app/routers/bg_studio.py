@@ -15,6 +15,7 @@ from bg_engines.common import free_memory
 from bg_engines.engines import ENGINES
 from bg_engines.stages import STAGES
 from bg_engines.runtime import estimate_seconds
+from app.services.memory_guard import is_low_ram_container, low_ram_503_response
 from app.services.bg_jobs import (
     BgJobQueueFull,
     BgJobRateLimited,
@@ -60,6 +61,8 @@ async def create_bg_job(
 ):
     if tier not in {s["id"] for s in STAGES}:
         raise HTTPException(status_code=422, detail="Unsupported background-removal stage.")
+    if tier in {"pro", "ultra"} and is_low_ram_container():
+        return low_ram_503_response()
     raw = await read_and_validate_bg_image(file)
     try:
         with Image.open(BytesIO(raw)) as source:

@@ -10,6 +10,7 @@ from app.config import get_settings
 from app.routers import bg_studio_router, health_router, image_tools_router, media_gen_router
 from app.services.admin_metrics import record_tool_error, record_tool_run
 from app.services.cleanup import periodic_cleanup_loop, purge_expired_files
+from app.services.memory_guard import container_ram_limit_gb, is_low_ram_container
 from bg_engines import models as bg_models
 
 logging.basicConfig(level=logging.INFO)
@@ -19,11 +20,23 @@ logger = logging.getLogger("zenvyra.api")
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings = get_settings()
+    limit_gb = container_ram_limit_gb()
+    if limit_gb is not None:
+        logger.info(
+            "Container memory limit: %.2f GiB (low_ram_guard=%s)",
+            limit_gb,
+            is_low_ram_container(),
+        )
+    else:
+        logger.info("Container memory limit: none detected (host/local mode)")
     purge_expired_files(settings.temp_dir, settings.file_retention_hours)
-    try:
-        await asyncio.to_thread(bg_models.warm_default)
-    except Exception as exc:
-        logger.warning("Background-removal model warmup skipped: %s", exc)
+    if not is_low_ram_container():
+        try:
+            await asyncio.to_thread(bg_models.warm_default)
+        except Exception as exc:
+            logger.warning("Background-removal model warmup skipped: %s", exc)
+    else:
+        logger.info("Skipping default model warmup on low-RAM container (< 2 GiB)")
     cleanup_task = asyncio.create_task(
         periodic_cleanup_loop(settings.temp_dir, settings.file_retention_hours)
     )

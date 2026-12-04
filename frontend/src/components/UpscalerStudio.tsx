@@ -17,7 +17,7 @@ import { useCredits } from "./CreditsContext";
 import { useToolHandoff } from "./ToolHandoffContext";
 import { SendToToolBar } from "./SendToToolBar";
 import { UpscaleCompareViewer } from "./UpscaleCompareViewer";
-import { fetchWithBackendWakeup, warmBackendHealth } from "@/lib/api";
+import { API_BASE, fetchWithBackendWakeup, warmBackendHealth } from "@/lib/api";
 
 const MAX_BYTES = 20 * 1024 * 1024;
 const MAX_OUTPUT_PIXELS = 64_000_000;
@@ -100,11 +100,19 @@ export function UpscalerStudio() {
 
   const [isDragging, setIsDragging] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
+  const [activeJobId, setActiveJobId] = useState<string | null>(null);
+  const [jobProgress, setJobProgress] = useState<{
+    stage: string;
+    progress: number;
+    elapsed: number;
+    queuePosition: number;
+  } | null>(null);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [processingMs, setProcessingMs] = useState<number | null>(null);
   const [outDims, setOutDims] = useState<{ w: number; h: number } | null>(null);
   const [outBytes, setOutBytes] = useState<number | null>(null);
   const [denoiseHint, setDenoiseHint] = useState<string | null>(null);
+  const [qualityWarning, setQualityWarning] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   useEffect(() => {
@@ -131,6 +139,7 @@ export function UpscalerStudio() {
     setOutDims(null);
     setOutBytes(null);
     setDenoiseHint(null);
+    setQualityWarning(null);
 
     if (!ACCEPTED_TYPES.has(selected.type.toLowerCase())) {
       setErrorMsg("Unsupported format. Please upload a JPG, PNG, or WebP image.");
@@ -190,6 +199,13 @@ export function UpscalerStudio() {
     setElapsedSec(0);
     setErrorMsg(null);
     setDenoiseHint(null);
+    setQualityWarning(null);
+    setJobProgress({
+      stage: "Uploading image",
+      progress: 1,
+      elapsed: 0,
+      queuePosition: 0,
+    });
 
     try {
       const formData = new FormData();
@@ -203,33 +219,91 @@ export function UpscalerStudio() {
       formData.append("keep_grain", String(keepGrain));
       formData.append("export_format", exportFormat);
 
-      const res = await fetchWithBackendWakeup("/api/v1/upscale", {
+      const res = await fetchWithBackendWakeup("/api/v1/upscale/process", {
         method: "POST",
         body: formData,
       });
 
       if (!res.ok) {
         const err = await res.json().catch(() => null);
-        throw new Error(err?.detail || "Upscaling failed.");
+        throw new Error(err?.detail || err?.error || "Upscaling failed.");
       }
 
-      const w = Number(res.headers.get("X-Original-Width") || 0);
-      const h = Number(res.headers.get("X-Original-Height") || 0);
-      if (w && h) setOutDims({ w, h });
-      const ms = res.headers.get("X-Processing-Ms");
-      if (ms) setProcessingMs(Number(ms));
-      const hint = res.headers.get("X-Denoise-Hint");
-      if (hint) setDenoiseHint(hint);
+      const { job_id: jobId } = await res.json();
+      if (!jobId) throw new Error("Upscale job was not created.");
+      setActiveJobId(jobId);
 
-      const blob = await res.blob();
-      setOutBytes(blob.size);
-      setResultUrl(URL.createObjectURL(blob));
-      consumeCredit();
+      let transientErrors = 0;
+      while (true) {
+        const statusRes = await fetch(`${API_BASE}/api/v1/upscale/jobs/${jobId}`, {
+          cache: "no-store",
+        }).catch(() => null);
+
+        if (!statusRes || !statusRes.ok) {
+          transientErrors += 1;
+          if (transientErrors > 4) {
+            throw new Error("Lost connection while checking upscale progress.");
+          }
+          await new Promise((r) => window.setTimeout(r, 1200));
+          continue;
+        }
+        transientErrors = 0;
+
+        const status = await statusRes.json();
+        setJobProgress({
+          stage: status.stage || "Upscaling",
+          progress: Number(status.progress) || 0,
+          elapsed: Number(status.elapsed) || 0,
+          queuePosition: Number(status.queue_position) || 0,
+        });
+
+        if (status.status === "error") {
+          throw new Error(status.error || "Upscaling failed.");
+        }
+        if (status.status === "cancelled") {
+          throw new Error("Upscaling cancelled.");
+        }
+        if (status.status === "complete") {
+          const resultRes = await fetch(
+            `${API_BASE}/api/v1/upscale/jobs/${jobId}/result`,
+            { cache: "no-store" }
+          );
+          if (!resultRes.ok) {
+            throw new Error("Could not download the upscaled image.");
+          }
+
+          const w = Number(resultRes.headers.get("X-Original-Width") || 0);
+          const h = Number(resultRes.headers.get("X-Original-Height") || 0);
+          if (w && h) setOutDims({ w, h });
+          const ms = resultRes.headers.get("X-Processing-Ms");
+          if (ms) setProcessingMs(Number(ms));
+          const hint = resultRes.headers.get("X-Denoise-Hint");
+          if (hint) setDenoiseHint(hint);
+          const qWarn = resultRes.headers.get("X-Quality-Warning");
+          if (qWarn) setQualityWarning(qWarn);
+
+          const blob = await resultRes.blob();
+          setOutBytes(blob.size);
+          setResultUrl(URL.createObjectURL(blob));
+          consumeCredit();
+          break;
+        }
+
+        await new Promise((r) => window.setTimeout(r, 900));
+      }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Failed to upscale image.");
     } finally {
+      setActiveJobId(null);
       setIsProcessing(false);
     }
+  };
+
+  const handleCancelUpscale = async () => {
+    if (!activeJobId) return;
+    await fetch(`${API_BASE}/api/v1/upscale/jobs/${activeJobId}/cancel`, {
+      method: "POST",
+    }).catch(() => {});
   };
 
   const handleDownload = () => {
@@ -268,6 +342,7 @@ export function UpscalerStudio() {
               setOutDims(null);
               setOutBytes(null);
               setDenoiseHint(null);
+              setQualityWarning(null);
               setErrorMsg(null);
             }}
             className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200 dark:border-zinc-800 px-3.5 py-2 text-xs font-medium hover:bg-zinc-100 dark:hover:bg-zinc-900"
@@ -289,6 +364,13 @@ export function UpscalerStudio() {
         <div className="mb-5 flex items-start gap-3 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 p-3.5 text-sm text-amber-900 dark:text-amber-200">
           <Info className="h-5 w-5 shrink-0 text-amber-500 mt-0.5" />
           <p>{denoiseHint} (denoise capped at 0.3 to preserve detail).</p>
+        </div>
+      )}
+
+      {qualityWarning && (
+        <div className="mb-5 flex items-start gap-3 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 p-3.5 text-sm text-amber-900 dark:text-amber-200">
+          <Info className="h-5 w-5 shrink-0 text-amber-500 mt-0.5" />
+          <p>{qualityWarning}</p>
         </div>
       )}
 
@@ -333,6 +415,31 @@ export function UpscalerStudio() {
       ) : (
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
           <div className="lg:col-span-8 space-y-3">
+            {isProcessing && resultUrl && (
+              <div className="rounded-xl border border-violet-300 dark:border-violet-800 bg-violet-50 dark:bg-violet-950/30 p-3 text-xs">
+                <div className="flex items-center justify-between gap-2 mb-1.5">
+                  <span className="font-semibold text-violet-900 dark:text-violet-200">
+                    {jobProgress?.stage || "Upscaling"} ({jobProgress?.progress ?? 0}%) •{" "}
+                    {Math.max(elapsedSec, Math.round(jobProgress?.elapsed ?? 0))}s
+                  </span>
+                  {activeJobId && (
+                    <button
+                      type="button"
+                      onClick={handleCancelUpscale}
+                      className="rounded-md border border-violet-300 dark:border-violet-700 px-2 py-0.5 font-medium hover:bg-violet-100 dark:hover:bg-violet-900"
+                    >
+                      Cancel
+                    </button>
+                  )}
+                </div>
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-violet-200 dark:bg-violet-900">
+                  <div
+                    className="h-full bg-violet-600 transition-all duration-300"
+                    style={{ width: `${Math.max(4, jobProgress?.progress ?? 4)}%` }}
+                  />
+                </div>
+              </div>
+            )}
             {resultUrl ? (
               <>
                 {processingMs !== null && (
@@ -359,14 +466,35 @@ export function UpscalerStudio() {
                   className="max-h-full max-w-full object-contain"
                 />
                 {isProcessing && (
-                  <div className="absolute inset-0 flex flex-col items-center justify-center bg-black/60 backdrop-blur-sm text-white px-4 text-center">
+                  <div className="absolute inset-0 flex flex-col items-center justify-center bg-black/65 backdrop-blur-sm text-white px-6 text-center">
                     <Loader2 className="h-10 w-10 animate-spin text-violet-400 mb-3" />
                     <p className="text-sm font-semibold">
-                      Upscaling {scale}× cleanly... {elapsedSec > 0 ? `(${elapsedSec}s)` : ""}
+                      {jobProgress?.stage || `Upscaling ${scale}× cleanly...`}{" "}
+                      ({Math.max(elapsedSec, Math.round(jobProgress?.elapsed ?? 0))}s)
                     </p>
-                    <p className="mt-1 text-xs text-zinc-300">
-                      Running tiled AI upscaling &amp; fidelity blend
+                    {jobProgress && jobProgress.queuePosition > 0 && (
+                      <p className="mt-1 text-xs text-amber-300">
+                        Queue position: #{jobProgress.queuePosition}
+                      </p>
+                    )}
+                    <div className="mt-3 h-2 w-64 max-w-full overflow-hidden rounded-full bg-white/20">
+                      <div
+                        className="h-full bg-violet-400 transition-all duration-300"
+                        style={{ width: `${Math.max(4, jobProgress?.progress ?? 4)}%` }}
+                      />
+                    </div>
+                    <p className="mt-1.5 text-xs text-zinc-300">
+                      {jobProgress?.progress ?? 0}% complete
                     </p>
+                    {activeJobId && (
+                      <button
+                        type="button"
+                        onClick={handleCancelUpscale}
+                        className="mt-3 rounded-lg border border-white/30 px-3 py-1 text-xs font-medium hover:bg-white/10"
+                      >
+                        Cancel
+                      </button>
+                    )}
                   </div>
                 )}
               </div>

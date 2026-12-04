@@ -586,7 +586,9 @@ export function BackgroundRemoverStudio() {
           let detail = "Failed to process image.";
           try {
             const errJson = await response.json();
-            if (errJson?.detail) detail = errJson.detail;
+            if (errJson?.detail || errJson?.error) {
+              detail = errJson.detail || errJson.error;
+            }
           } catch {
             // fallback
           }

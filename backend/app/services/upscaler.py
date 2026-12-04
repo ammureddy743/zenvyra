@@ -17,6 +17,7 @@ import numpy as np
 from PIL import Image, ImageCms, ImageOps
 
 from app.config import get_settings
+from bg_engines.common import available_ram_gb
 
 if TYPE_CHECKING:
     import onnxruntime as ort
@@ -51,6 +52,14 @@ class UpscaleLimitError(ValueError):
     """Raised when the requested output exceeds BG_UPSCALE_MAX_PIXELS."""
 
 
+class UpscaleCancelled(RuntimeError):
+    """Raised when an in-flight upscale job is cancelled."""
+
+
+class UpscaleBusyError(RuntimeError):
+    """Raised when another upscale job is holding the worker lock."""
+
+
 @dataclass
 class UpscaleResult:
     image_bytes: bytes
@@ -62,6 +71,7 @@ class UpscaleResult:
     denoise_hint: str | None = None
     estimated_noise: float = 0.0
     faces_detected: int = 0
+    quality_warning: str | None = None
 
 
 def _model_cache_dir() -> Path:
@@ -104,12 +114,13 @@ def _ort_session(key: str, filename: str, url: str) -> ort.InferenceSession:
         import onnxruntime as ort
 
         model_path = _ensure_model_file(filename, url)
+        low_ram = available_ram_gb() < 1.5
         opts = ort.SessionOptions()
-        opts.intra_op_num_threads = 0
+        opts.intra_op_num_threads = 2 if low_ram else 0
         opts.inter_op_num_threads = 1
         opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-        opts.enable_cpu_mem_arena = True
-        opts.enable_mem_pattern = True
+        opts.enable_cpu_mem_arena = not low_ram
+        opts.enable_mem_pattern = not low_ram
         _MODEL_CACHE[key] = ort.InferenceSession(
             str(model_path),
             sess_options=opts,
@@ -219,30 +230,58 @@ def upscale_4x_tiled(
     tile_size: int = TILE_SIZE,
     overlap: int = TILE_OVERLAP,
     tile_fn: Callable[[np.ndarray], np.ndarray] | None = None,
+    target_scale: Literal[2, 4] = 4,
+    progress_callback: Callable[[str, int], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> np.ndarray:
     """Run 4x super-resolution in overlapping float32 tiles with feathered blending."""
     fn = tile_fn or _run_sr_tile
     h, w = img_f.shape[:2]
 
-    if h <= tile_size and w <= tile_size:
-        return np.clip(fn(img_f), 0.0, 1.0).astype(np.float32)
+    def _check_cancel() -> None:
+        if cancel_check is not None and cancel_check():
+            raise UpscaleCancelled("Image upscaling was cancelled.")
 
-    out_h, out_w = h * SR_SCALE, w * SR_SCALE
+    if h <= tile_size and w <= tile_size:
+        _check_cancel()
+        if progress_callback is not None:
+            progress_callback("Upscaling tile 1/1", 20)
+        tile_out = np.clip(fn(img_f), 0.0, 1.0).astype(np.float32)
+        if target_scale == 2:
+            tile_out = np.clip(
+                cv2.resize(tile_out, (w * 2, h * 2), interpolation=cv2.INTER_LANCZOS4),
+                0.0,
+                1.0,
+            ).astype(np.float32)
+        if progress_callback is not None:
+            progress_callback("Upscaling tile 1/1", 65)
+        return tile_out
+
+    out_scale = 2 if target_scale == 2 else SR_SCALE
+    out_h, out_w = h * out_scale, w * out_scale
     acc = np.zeros((out_h, out_w, 3), dtype=np.float32)
     weight_acc = np.zeros((out_h, out_w, 1), dtype=np.float32)
 
     y_starts = _tile_starts(h, tile_size, overlap)
     x_starts = _tile_starts(w, tile_size, overlap)
-    out_fade = overlap * SR_SCALE
+    total_tiles = len(y_starts) * len(x_starts)
+    tile_idx = 0
+    out_fade = overlap * out_scale
 
     for y0 in y_starts:
         y1 = min(h, y0 + tile_size)
-        oy0, oy1 = y0 * SR_SCALE, y1 * SR_SCALE
+        oy0, oy1 = y0 * out_scale, y1 * out_scale
         wy = _feather_1d(oy1 - oy0, out_fade, fade_start=(y0 > 0), fade_end=(y1 < h))
 
         for x0 in x_starts:
+            _check_cancel()
+            tile_idx += 1
+            if progress_callback is not None:
+                pct = 12 + int((tile_idx - 1) / max(1, total_tiles) * 53)
+                progress_callback(f"Upscaling tile {tile_idx}/{total_tiles}", pct)
+
             x1 = min(w, x0 + tile_size)
-            ox0, ox1 = x0 * SR_SCALE, x1 * SR_SCALE
+            ox0, ox1 = x0 * out_scale, x1 * out_scale
             wx = _feather_1d(ox1 - ox0, out_fade, fade_start=(x0 > 0), fade_end=(x1 < w))
 
             tile_out = fn(img_f[y0:y1, x0:x1])
@@ -251,6 +290,17 @@ def upscale_4x_tiled(
             else:
                 tile_out = tile_out.copy()
             np.clip(tile_out, 0.0, 1.0, out=tile_out)
+            if target_scale == 2:
+                tile_out = np.clip(
+                    cv2.resize(
+                        tile_out,
+                        ((x1 - x0) * 2, (y1 - y0) * 2),
+                        interpolation=cv2.INTER_LANCZOS4,
+                    ),
+                    0.0,
+                    1.0,
+                ).astype(np.float32)
+
             w2d = (wy[:, None] * wx[None, :])[:, :, None]
             tile_out *= w2d
 
@@ -529,13 +579,26 @@ def process_upscale(
     sr_tile_fn: Callable[[np.ndarray], np.ndarray] | None = None,
     face_detect_fn: Callable[[np.ndarray], list[tuple[int, int, int, int]]] | None = None,
     face_restore_fn: Callable[[np.ndarray], np.ndarray] | None = None,
+    progress_callback: Callable[[str, int], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> UpscaleResult:
     """Faithful image upscaler using tiled Real-ESRGAN, frequency fidelity blend, and GFPGAN."""
     started = time.perf_counter()
     max_pixels = get_settings().bg_upscale_max_pixels
 
-    with _UPSCALE_LOCK:
+    def _report(stage: str, pct: int) -> None:
+        if cancel_check is not None and cancel_check():
+            raise UpscaleCancelled("Image upscaling was cancelled.")
+        if progress_callback is not None:
+            progress_callback(stage, pct)
+
+    if not _UPSCALE_LOCK.acquire(timeout=20.0):
+        raise UpscaleBusyError(
+            "Upscaler service is busy with another image. Please retry in a few seconds."
+        )
+    try:
         try:
+            _report("Decoding image", 4)
             opened = Image.open(BytesIO(raw_bytes))
             input_icc = opened.info.get("icc_profile")
             input_exif = opened.getexif()
@@ -587,9 +650,11 @@ def process_upscale(
 
             est_noise = _estimate_noise(src_f)
             denoise_hint: str | None = None
+            quality_warning: str | None = None
             working_f = src_f
 
             if denoise > 0:
+                _report("Applying pre-denoise", 8)
                 if est_noise < LOW_NOISE_THRESHOLD:
                     effective_denoise = min(float(denoise), 0.3)
                     denoise_hint = "Photo is clean, denoise not needed"
@@ -598,17 +663,22 @@ def process_upscale(
                 if effective_denoise > 0:
                     working_f = _apply_nlm_denoise(working_f, effective_denoise)
 
-            # Always run 4x Real-ESRGAN in tiles, then Lanczos-downscale for 2x.
-            ai_4x = upscale_4x_tiled(working_f, tile_fn=sr_tile_fn)
-            if scale == 2:
+            # Run 4x Real-ESRGAN in tiles (downscaling each tile for 2x to keep RAM low).
+            if fidelity >= 100.0 and not (face_enhance and face_strength > 0):
+                _report("Resizing reference", 45)
                 ai_f = np.clip(
-                    cv2.resize(ai_4x, (target_w, target_h), interpolation=cv2.INTER_LANCZOS4),
+                    cv2.resize(working_f, (target_w, target_h), interpolation=cv2.INTER_CUBIC),
                     0.0,
                     1.0,
                 ).astype(np.float32)
-                del ai_4x
             else:
-                ai_f = ai_4x
+                ai_f = upscale_4x_tiled(
+                    working_f,
+                    tile_fn=sr_tile_fn,
+                    target_scale=scale,
+                    progress_callback=progress_callback,
+                    cancel_check=cancel_check,
+                )
 
             # Free SR session before loading face detector / GFPGAN.
             if sr_tile_fn is None:
@@ -616,15 +686,22 @@ def process_upscale(
 
             faces_detected = 0
             if face_enhance and face_strength > 0:
-                ai_f, faces_detected = _enhance_faces(
-                    ai_f,
-                    face_strength=face_strength,
-                    detect_fn=face_detect_fn,
-                    gfpgan_fn=face_restore_fn,
-                )
-                if face_restore_fn is None:
-                    free_upscale_models()
+                _report("Checking faces", 70)
+                if face_restore_fn is None and available_ram_gb() < 0.9:
+                    quality_warning = (
+                        "Face restoration was skipped because the server has under 0.9 GB free RAM."
+                    )
+                else:
+                    ai_f, faces_detected = _enhance_faces(
+                        ai_f,
+                        face_strength=face_strength,
+                        detect_fn=face_detect_fn,
+                        gfpgan_fn=face_restore_fn,
+                    )
+                    if face_restore_fn is None:
+                        free_upscale_models()
 
+            _report("Blending source fidelity", 80)
             # Keep source tones from the untouched original; denoise only informs
             # the AI pass and must not replace the low-frequency reference.
             blended_f = apply_fidelity_blend(src_f, ai_f, fidelity=fidelity)
@@ -633,14 +710,18 @@ def process_upscale(
                 del working_f
             del src_f
 
+            _report("Applying edge-masked sharpen", 88)
             sharpened_f = apply_edge_masked_sharpen(blended_f, sharpen=sharpen)
             del blended_f
 
             if keep_grain:
+                _report("Matching natural grain", 92)
                 final_f = _apply_natural_grain(sharpened_f, est_noise)
                 del sharpened_f
             else:
                 final_f = sharpened_f
+
+            _report("Encoding output", 96)
 
             # Single final 8-bit quantization right before saving.
             rgb_u8 = np.clip(np.rint(final_f * 255.0), 0, 255).astype(np.uint8)
@@ -706,7 +787,10 @@ def process_upscale(
                 denoise_hint=denoise_hint,
                 estimated_noise=est_noise,
                 faces_detected=faces_detected,
+                quality_warning=quality_warning,
             )
         finally:
             free_upscale_models()
             gc.collect()
+    finally:
+        _UPSCALE_LOCK.release()

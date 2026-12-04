@@ -10,6 +10,7 @@ import uuid
 
 from bg_engines import BgRemovalResult, process_background_removal
 from bg_engines.runtime import BgProcessingCancelled, estimate_seconds
+from app.services.memory_guard import log_heavy_end, log_heavy_start
 
 
 @dataclass
@@ -110,6 +111,7 @@ def _run_job(job: BgJob) -> None:
         job.started_at = time.time()
         job.status = "running"
         job.progress = 2
+    log_heavy_start("bg-job", f"{job.width}x{job.height}", job.tier)
     try:
         if job.tier in {"pro", "ultra"}:
             with job.lock:
@@ -140,16 +142,19 @@ def _run_job(job: BgJob) -> None:
             job.status = "complete"
             job.progress = 100
             job.stage = "Complete"
+        log_heavy_end("bg-job", "complete", result.processing_ms)
     except BgProcessingCancelled as exc:
         with job.lock:
             job.status = "cancelled"
             job.stage = "Cancelled"
             job.error = str(exc)
+        log_heavy_end("bg-job", "cancelled", int((time.time() - (job.started_at or time.time())) * 1000))
     except Exception as exc:
         with job.lock:
             job.status = "error"
             job.stage = "Failed"
             job.error = str(exc)
+        log_heavy_end("bg-job", "error", int((time.time() - (job.started_at or time.time())) * 1000))
     finally:
         job.raw_bytes = b""
 
