@@ -47,6 +47,8 @@ app.add_middleware(
         "X-Tier-Used",
         "X-Processing-Ms",
         "X-Duration-Sec",
+        "X-Click-Remove-Rejected",
+        "X-Click-Remove-Reason",
     ],
 )
 

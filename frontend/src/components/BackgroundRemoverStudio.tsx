@@ -439,6 +439,7 @@ export function BackgroundRemoverStudio() {
   const [isBatchProcessing, setIsBatchProcessing] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
   const [isDownloadingMask, setIsDownloadingMask] = useState(false);
+  const [hasEditedAlpha, setHasEditedAlpha] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [processingMs, setProcessingMs] = useState<number | null>(null);
   const [qualityWarning, setQualityWarning] = useState<string | null>(null);
@@ -594,6 +595,7 @@ export function BackgroundRemoverStudio() {
         const blob = await response.blob();
         const url = URL.createObjectURL(blob);
         setResultUrl(url);
+        setHasEditedAlpha(false);
         consumeCredit();
       } catch (err) {
         const msg =
@@ -632,6 +634,7 @@ export function BackgroundRemoverStudio() {
       setQualityWarning(null);
       setSuggestedNote(null);
       setResultUrl(null);
+      setHasEditedAlpha(false);
       setProcessingMs(null);
       if (maskCacheRef.current) {
         URL.revokeObjectURL(maskCacheRef.current.url);
@@ -1073,8 +1076,8 @@ export function BackgroundRemoverStudio() {
         ? `${baseName}-${getBgColorSlug(bgColor)}.${ext}`
         : `${baseName}-cutout.${ext}`;
 
-    // Server-side full-resolution export for png_flat/jpg/webp/tiff, solid color, ecommerce, or drop shadow
-    if (needsServerExport && outlinePx === 0 && !trimTransparent) {
+    // Server-side full-resolution export when alpha wasn't manually edited
+    if (!hasEditedAlpha && needsServerExport && outlinePx === 0 && !trimTransparent) {
       await downloadFromServer(chosenFmt, filename);
       return;
     }
@@ -1103,7 +1106,11 @@ export function BackgroundRemoverStudio() {
       const ctx = canvas.getContext("2d");
       if (!ctx) return;
 
-      if (backdropMode === "color" || (backdropMode === "transparent" && chosenFmt === "jpg")) {
+      if (
+        backdropMode === "color" ||
+        chosenFmt === "jpg" ||
+        chosenFmt === "png_flat"
+      ) {
         ctx.fillStyle = bgColor;
         ctx.fillRect(0, 0, canvas.width, canvas.height);
       }
@@ -1193,6 +1200,53 @@ export function BackgroundRemoverStudio() {
   const handleDownloadMask = async () => {
     if (!file) return;
     const baseName = file.name.replace(/\.[^/.]+$/, "");
+    if (hasEditedAlpha && resultUrl) {
+      setIsDownloadingMask(true);
+      setErrorMsg(null);
+      try {
+        const fg = new Image();
+        fg.crossOrigin = "anonymous";
+        await new Promise<void>((resolve, reject) => {
+          fg.onload = () => resolve();
+          fg.onerror = () => reject(new Error("Failed to read edited cutout."));
+          fg.src = resultUrl;
+        });
+        const canvas = document.createElement("canvas");
+        canvas.width = fg.naturalWidth;
+        canvas.height = fg.naturalHeight;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) return;
+        ctx.drawImage(fg, 0, 0);
+        const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        const px = imgData.data;
+        for (let i = 0; i < px.length; i += 4) {
+          const a = px[i + 3];
+          px[i] = a;
+          px[i + 1] = a;
+          px[i + 2] = a;
+          px[i + 3] = 255;
+        }
+        ctx.putImageData(imgData, 0, 0);
+        const blob = await new Promise<Blob | null>((resolve) =>
+          canvas.toBlob((b) => resolve(b), "image/png")
+        );
+        if (!blob) return;
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `${baseName}-zenvyra-mask.png`;
+        a.click();
+        URL.revokeObjectURL(url);
+      } catch (err) {
+        setErrorMsg(
+          err instanceof Error ? err.message : "Could not export edited mask PNG."
+        );
+      } finally {
+        setIsDownloadingMask(false);
+      }
+      return;
+    }
+
     const cacheKey = `${file.name}-${file.size}-${file.lastModified}-${tier}-${feather}-${smooth}-${shiftEdge}`;
     if (maskCacheRef.current?.key === cacheKey) {
       const a = document.createElement("a");
@@ -1246,6 +1300,7 @@ export function BackgroundRemoverStudio() {
     setFile(null);
     setOriginalUrl(null);
     setResultUrl(null);
+    setHasEditedAlpha(false);
     setDimensions(null);
     setQualityWarning(null);
     setErrorMsg(null);
@@ -1803,8 +1858,12 @@ export function BackgroundRemoverStudio() {
                 ) : (
                   <BrushTouchupCanvas
                     originalSrc={originalUrl}
+                    originalFile={file}
                     resultSrc={resultUrl}
-                    onUpdatedResult={(newDataUrl) => setResultUrl(newDataUrl)}
+                    onUpdatedResult={(newUrl) => {
+                      setResultUrl(newUrl);
+                      setHasEditedAlpha(true);
+                    }}
                   />
                 )}
               </>

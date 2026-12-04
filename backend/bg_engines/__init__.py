@@ -13,13 +13,14 @@ import threading
 import time
 from dataclasses import dataclass
 from io import BytesIO
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 from PIL import Image, ImageOps
 
 from . import models
 from .common import (
+    analyze,
     available_ram_gb,
     blend_hair_detail,
     compute_drop_shadow_alpha,
@@ -27,10 +28,13 @@ from .common import (
     frame_ecommerce_square,
     free_memory,
     refine_alpha_guided_strips,
+    remove_background_text,
     resize_f32,
+    safe_step,
+    score_result,
     upsample_rgb_strip,
 )
-from .engines import ENGINES, EngineUnavailable
+from .engines import ENGINES, Engine, EngineOutput, EngineUnavailable
 from .stages import STAGE_BY_ID, STAGES, normalize_format
 
 Tier = Literal["quick", "balanced", "portrait", "pro", "ultra"]
@@ -44,10 +48,25 @@ TIER_WORK_SIDE: dict[str, int] = {
     "pro": 2400,
     "ultra": 3000,
 }
+_NEXT_TIER: dict[str, Tier] = {
+    "quick": "balanced",
+    "balanced": "pro",
+    "portrait": "pro",
+    "pro": "ultra",
+}
 _LOCK = threading.Semaphore(1)       # one request at a time on small servers
 
+
+def _score_rank(s: dict[str, Any]) -> tuple[int, float, float, float]:
+    return (
+        1 if s["ok"] else 0,
+        -float(s["fragment_count"]),
+        -float(s["fringe_score"]) - float(s["halo_score"]),
+        -abs(1.0 - float(s["area_ratio"])),
+    )
+
 # Map your existing UI option labels / old model ids to tiers
-UI_TO_TIER = {
+UI_TO_TIER: dict[str, Tier] = {
     "Quick Draft (Fastest)": "quick",
     "Balanced Studio": "balanced",
     "Portrait & People": "portrait",
@@ -68,6 +87,7 @@ class BgRemovalResult:
     quality_warning: str | None
     processing_ms: int
     log: list[str]
+    score: dict[str, Any] | None = None
 
 
 def _parse_hex(c: str) -> tuple[int, int, int]:
@@ -90,7 +110,7 @@ def _max_output_side(ram_gb: float, stage_max_px: int = 6000) -> int:
     return min(cap, 3600) if ram_gb < 3.0 else cap
 
 
-def _run_with_captured_mask(engine, work_img: Image.Image) -> tuple[object, np.ndarray | None]:
+def _run_with_captured_mask(engine: Engine, work_img: Image.Image) -> tuple[EngineOutput, np.ndarray | None]:
     """Run engine while capturing raw model mask(s) without altering engine module logic."""
     orig_segment = models.segment
     captured: list[np.ndarray] = []
@@ -229,22 +249,38 @@ def process_background_removal(
             width, height = img.size
 
             work_cache: dict[int, Image.Image] = {}
-            out = None
-            raw_mask = None
+
+            def get_work_img(t_id: str) -> Image.Image:
+                target_side = min(max(width, height), TIER_WORK_SIDE[t_id])
+                if target_side >= max(width, height):
+                    return img
+                if target_side not in work_cache:
+                    w_copy = img.copy()
+                    w_copy.thumbnail((target_side, target_side), Image.Resampling.LANCZOS)
+                    work_cache[target_side] = w_copy
+                return work_cache[target_side]
+
+            def postprocess_work(e_out: EngineOutput, r_mask: np.ndarray | None, t_id: str) -> np.ndarray:
+                rw = e_out.alpha
+                if STAGE_BY_ID[t_id]["features"]["hair_detail"] and r_mask is not None:
+                    rw = blend_hair_detail(r_mask, rw, hair_detail)
+                return safe_step(
+                    "remove_bg_text",
+                    rw,
+                    lambda a: remove_background_text(a, e_out.log),
+                    0.45,
+                    e_out.log,
+                )
+
+            out: EngineOutput | None = None
+            raw_mask: np.ndarray | None = None
+            work_img = img
             work_side_used = max(width, height)
             while out is None:
                 engine = ENGINES[used]
                 try:
                     engine.check_resources(ram)
-                    target_side = min(max(width, height), TIER_WORK_SIDE[used])
-                    if target_side >= max(width, height):
-                        work_img = img
-                    else:
-                        if target_side not in work_cache:
-                            w_copy = img.copy()
-                            w_copy.thumbnail((target_side, target_side), Image.Resampling.LANCZOS)
-                            work_cache[target_side] = w_copy
-                        work_img = work_cache[target_side]
+                    work_img = get_work_img(used)
                     work_side_used = max(work_img.size)
                     out, raw_mask = _run_with_captured_mask(engine, work_img)
                 except (EngineUnavailable, MemoryError) as exc:
@@ -256,11 +292,53 @@ def process_background_removal(
                         raise
                     warning = f"{used} unavailable ({exc}); used {engine.fallback}."
                     used = engine.fallback
-            work_cache.clear()
 
-            refined_work = out.alpha
-            if stage_features["hair_detail"] and raw_mask is not None:
-                refined_work = blend_hair_detail(raw_mask, refined_work, hair_detail)
+            refined_work = postprocess_work(out, raw_mask, used)
+            out_rgb_work = resize_f32(out.rgb, work_img.size[::-1]) if out.rgb.shape[:2] != (work_img.height, work_img.width) else out.rgb
+            first_mask = raw_mask if raw_mask is not None else out.alpha
+            score = score_result(out_rgb_work, refined_work, first_mask, analyze(out_rgb_work, first_mask))
+            out.log.append(f"score: {score}")
+
+            if not score["ok"] and used in _NEXT_TIER:
+                next_tier = _NEXT_TIER[used]
+                next_engine = ENGINES[next_tier]
+                try:
+                    next_engine.check_resources(ram)
+                    retry_img = get_work_img(next_tier)
+                    retry_out, retry_mask = _run_with_captured_mask(next_engine, retry_img)
+                    retry_refined = postprocess_work(retry_out, retry_mask, next_tier)
+                    retry_rgb = (
+                        resize_f32(retry_out.rgb, retry_img.size[::-1])
+                        if retry_out.rgb.shape[:2] != (retry_img.height, retry_img.width)
+                        else retry_out.rgb
+                    )
+                    retry_first = retry_mask if retry_mask is not None else retry_out.alpha
+                    retry_score = score_result(
+                        retry_rgb, retry_refined, retry_first, analyze(retry_rgb, retry_first)
+                    )
+                    retry_out.log.append(f"score: {retry_score}")
+                    if _score_rank(retry_score) >= _score_rank(score):
+                        prev_used = used
+                        used = next_tier
+                        out = retry_out
+                        raw_mask = retry_mask
+                        refined_work = retry_refined
+                        work_side_used = max(retry_img.size)
+                        out.log.append(f"retry: {prev_used}->{next_tier} kept {next_tier} ({score} -> {retry_score})")
+                        score = retry_score
+                    else:
+                        out.log.append(f"retry: {used}->{next_tier} kept {used} ({score} >= {retry_score})")
+                except (EngineUnavailable, MemoryError) as exc:
+                    out.log.append(f"retry: {used}->{next_tier} skipped ({exc})")
+
+            if not score["ok"]:
+                q_msg = (
+                    f"Quality check flagged potential edge/fragment issues on {used} "
+                    f"(fragments={score['fragment_count']}, fringe={score['fringe_score']:.2f}, halo={score['halo_score']:.2f})."
+                )
+                warning = f"{warning} {q_msg}".strip() if warning else q_msg
+
+            work_cache.clear()
 
             img_u8 = np.asarray(img, dtype=np.uint8)
             alpha_full = resize_f32(refined_work, (width, height))
@@ -343,4 +421,4 @@ def process_background_removal(
     ms = int((time.perf_counter() - started) * 1000)
     log = out.log
     print(f"[bg] tier={tier}->{used} model={out.model_used} out={width}x{height} {ms}ms | " + " | ".join(log))
-    return BgRemovalResult(buf.getvalue(), ctype, width, height, out.model_used, tier, used, warning, ms, log)
+    return BgRemovalResult(buf.getvalue(), ctype, width, height, out.model_used, tier, used, warning, ms, log, score=score)

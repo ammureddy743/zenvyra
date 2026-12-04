@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import gc
 import os
-from typing import Callable, cast
+from typing import Any, Callable, cast
 
 import numpy as np
 from PIL import Image
@@ -167,7 +167,7 @@ def decontaminate(rgb: np.ndarray, alpha: np.ndarray, strength: float = 0.85) ->
     idx = cast(np.ndarray, ndi.distance_transform_edt(~solid, return_distances=False, return_indices=True))
     nearest = rgb[idx[0], idx[1]]
     band = ((alpha > 0.01) & (alpha < 0.96) & (luma(rgb) >= 0.25)).astype(np.float32)
-    w = np.clip(strength * (1.0 - 0.5 * alpha), 0.0, 1.0) * band
+    w = np.clip(1.0 - np.clip((alpha - 0.55) / 0.41, 0.0, 1.0) * 0.35, 0.0, 1.0) * band
     return ((1.0 - w[..., None]) * rgb + w[..., None] * nearest).astype(np.float32)
 
 
@@ -252,15 +252,63 @@ def keep_main_subject(alpha: np.ndarray, rgb: np.ndarray, min_rel_area: float = 
     keep_core = np.isin(lab, keep_ids[keep_ids > 0])
     # rebuild attached detail (hair, sheer cloth) with a small, strict geodesic dilation
     n_it = max(2, round(0.012 * min(a.shape)))
-    reddish = ((img[..., 0] - img[..., 1]) > 0.22) & ((img[..., 0] - img[..., 2]) > 0.10)
-    allowed = (a > 0.03) & (~reddish | keep_core)
-    keep = ndi.binary_dilation(keep_core, iterations=n_it, mask=allowed) | keep_core
+    keep = ndi.binary_dilation(keep_core, iterations=n_it, mask=(a > 0.03)) | keep_core
     full = resize_f32(ndi.gaussian_filter(keep.astype(np.float32), 1.0), (alpha.shape[1], alpha.shape[0]))
     full = ndi.gaussian_filter(full, 2.0)
     dropped = 1.0 - float(keep.sum()) / max(float(core.sum()), 1.0)
     if log is not None:
         log.append(f"keep_main_subject: kept {int((keep_ids > 0).sum())} piece(s), dropped ~{max(dropped, 0):.1%} of subject area")
     return alpha * full
+
+
+def remove_background_text(
+    alpha: np.ndarray,
+    log: list[str] | None = None,
+    min_rel_core: float = 0.10,
+) -> np.ndarray:
+    """Drop detached background text, letters, and signs while preserving subjects and attached limbs/hair."""
+    _, size = small_side(alpha.shape, target=1000)
+    a = resize_f32(alpha, size)
+    solid = a > 0.45
+    if not solid.any():
+        return alpha
+
+    r_open = max(2, round(0.012 * min(a.shape)))
+    opened = ndi.binary_opening(solid, structure=np.ones((2 * r_open + 1, 2 * r_open + 1)))
+    if not opened.any():
+        # Pure text/wire graphic with no thick subject core — leave untouched.
+        return alpha
+
+    lab, n = ndi.label(opened)
+    if n == 0:
+        return alpha
+    sizes = np.bincount(lab.ravel())
+    sizes[0] = 0
+    keep_ids = np.where(sizes >= min_rel_core * sizes.max())[0]
+    keep_ids = keep_ids[keep_ids > 0]
+    if keep_ids.size == 0:
+        return alpha
+    main_cores = np.isin(lab, keep_ids)
+
+    # Full geodesic propagation inside strong subject pixels keeps thin limbs/handles/straps intact,
+    # while never jumping across background gaps into detached letters, words, or wall signs.
+    attached = ndi.binary_dilation(main_cores, iterations=-1, mask=(a > 0.35)) | main_cores
+    # Recover soft edge hair/feather connected to the subject, plus a 3px guard margin so edges aren't dimmed.
+    n_hair = max(2, round(0.008 * min(a.shape)))
+    soft_attached = ndi.binary_dilation(attached, iterations=n_hair, mask=(a > 0.03)) | attached
+    fg_any = a > 0.03
+    if not (fg_any & ~soft_attached).any():
+        return alpha
+
+    safe_zone = ndi.binary_dilation(soft_attached, iterations=3)
+    keep_full = resize_f32(
+        ndi.gaussian_filter(safe_zone.astype(np.float32), 1.0),
+        (alpha.shape[1], alpha.shape[0]),
+    )
+    removed_px = int(((a > 0.08) & ~safe_zone).sum())
+    if log is not None and removed_px > 0:
+        log.append(f"remove_bg_text: dropped {removed_px} detached background/text px")
+    return np.clip(alpha * keep_full, 0.0, 1.0).astype(np.float32)
 
 
 def restore_thick_regions(alpha: np.ndarray, union_mask: np.ndarray, log: list[str]) -> np.ndarray:
@@ -289,6 +337,240 @@ def restore_thick_regions(alpha: np.ndarray, union_mask: np.ndarray, log: list[s
     soft = resize_f32(soft, (alpha.shape[1], alpha.shape[0]))
     log.append(f"restore_thick_regions: restored {count} region(s)")
     return np.maximum(alpha, soft * union_mask)
+
+
+def _detect_face_ellipse(rgb_s: np.ndarray, alpha_s: np.ndarray) -> np.ndarray:
+    """Detect skin-colored upper subject region and return an exclusion ellipse mask."""
+    h, w = alpha_s.shape
+    subj = alpha_s > 0.5
+    if not subj.any():
+        return np.zeros((h, w), dtype=bool)
+    ys_s, _ = np.where(subj)
+    mid_y = (int(ys_s.min()) + int(ys_s.max())) * 0.5
+    yy, xx = np.mgrid[:h, :w]
+
+    rgb_u8 = np.clip(np.rint(rgb_s * 255.0), 0, 255).astype(np.uint8)
+    ycbcr = np.asarray(Image.fromarray(rgb_u8, "RGB").convert("YCbCr"))
+    cb = ycbcr[:, :, 1]
+    cr = ycbcr[:, :, 2]
+    skin = subj & (yy <= mid_y) & (cb >= 77) & (cb <= 127) & (cr >= 133) & (cr <= 173)
+    if int(skin.sum()) < 25:
+        return np.zeros((h, w), dtype=bool)
+
+    lab, n = ndi.label(skin)
+    if n == 0:
+        return np.zeros((h, w), dtype=bool)
+    sizes = np.bincount(lab.ravel())
+    sizes[0] = 0
+    best = int(np.argmax(sizes))
+    if best == 0 or sizes[best] < 25:
+        return np.zeros((h, w), dtype=bool)
+    fy, fx = np.where(lab == best)
+    cy = 0.5 * (float(fy.min()) + float(fy.max()))
+    cx = 0.5 * (float(fx.min()) + float(fx.max()))
+    ry = max(4.0, 0.65 * (float(fy.max() - fy.min()) + 1.0))
+    rx = max(4.0, 0.65 * (float(fx.max() - fx.min()) + 1.0))
+    return (((xx - cx) / rx) ** 2 + ((yy - cy) / ry) ** 2) <= 1.0
+
+
+def remove_foreign_fringe(
+    rgb: np.ndarray,
+    alpha: np.ndarray,
+    first_mask: np.ndarray | None = None,
+    log: list[str] | None = None,
+) -> np.ndarray:
+    """Remove small (<4% of subject) soft foreign-colour blobs regardless of hue, protecting core, face, and thick regions."""
+    _, size = small_side(alpha.shape, target=800)
+    rgb_s = resize_f32(rgb, size)
+    alpha_s = resize_f32(alpha, size)
+    mask_s = resize_f32(first_mask, size) if first_mask is not None else alpha_s
+
+    subj = alpha_s > 0.5
+    subj_area = float(subj.sum())
+    if subj_area < 20:
+        return alpha
+
+    r_erode = max(2, round(0.005 * min(alpha_s.shape)))
+    core = ndi.binary_erosion(alpha_s > 0.95, iterations=r_erode)
+    if not core.any():
+        core = alpha_s > 0.92
+    if not core.any():
+        return alpha
+
+    dist_to_core, idx = cast(
+        tuple[np.ndarray, np.ndarray],
+        ndi.distance_transform_edt(~core, return_distances=True, return_indices=True),
+    )
+    nearest_rgb = rgb_s[idx[0], idx[1]]
+    colour_dist = np.linalg.norm(rgb_s - nearest_rgb, axis=-1)
+
+    zone = (alpha_s > 0.03) & (dist_to_core >= 3) & ~core
+    foreign = zone & (colour_dist > 0.30) & (alpha_s < 0.9)
+    if not foreign.any():
+        return alpha
+
+    # Protect face ellipse and thick regions (e.g. white hat / thick accessories)
+    face_ellipse = _detect_face_ellipse(rgb_s, alpha_s)
+    r_thick = max(3, round(0.015 * min(mask_s.shape)))
+    thick_prot = ndi.binary_opening(mask_s > 0.8, structure=np.ones((2 * r_thick + 1, 2 * r_thick + 1)))
+    if thick_prot.any():
+        thick_prot = ndi.binary_dilation(thick_prot, iterations=2)
+    foreign &= ~face_ellipse & ~thick_prot
+    if not foreign.any():
+        return alpha
+
+    lab, n = ndi.label(foreign)
+    if n == 0:
+        return alpha
+    sizes = np.bincount(lab.ravel())
+    sizes[0] = 0
+    small_ids = np.where((sizes > 0) & (sizes < 0.04 * subj_area))[0]
+    if small_ids.size == 0:
+        return alpha
+
+    kill_mask = np.isin(lab, small_ids)
+    kill_soft_s = np.clip(ndi.gaussian_filter(kill_mask.astype(np.float32), 1.0), 0.0, 1.0)
+    kill_full = resize_f32(kill_soft_s, (alpha.shape[1], alpha.shape[0]))
+    out = np.clip(alpha * (1.0 - kill_full), 0.0, 1.0).astype(np.float32)
+    if log is not None:
+        log.append(f"remove_foreign_fringe: targeted {int(kill_mask.sum())} small-scale px")
+    return out
+
+
+def apply_consensus(
+    alpha: np.ndarray,
+    mask_a: np.ndarray,
+    mask_b: np.ndarray | None,
+    union_alpha: np.ndarray,
+    log: list[str] | None = None,
+) -> np.ndarray:
+    """Attenuate uncertain pixels where primary (A) and person (B) models disagree, protecting core and thick regions."""
+    if mask_b is None:
+        if log is not None:
+            log.append("consensus: skipped (single model / low RAM)")
+        return alpha
+
+    h, w = alpha.shape
+    a_m = resize_f32(mask_a, (w, h)) if mask_a.shape != alpha.shape else mask_a
+    b_m = resize_f32(mask_b, (w, h)) if mask_b.shape != alpha.shape else mask_b
+    u_m = resize_f32(union_alpha, (w, h)) if union_alpha.shape != alpha.shape else union_alpha
+
+    r_erode = max(2, round(0.005 * min(h, w)))
+    core = ndi.binary_erosion(alpha > 0.95, iterations=r_erode)
+    if not core.any():
+        core = alpha > 0.92
+    dist_to_core = (
+        cast(np.ndarray, ndi.distance_transform_edt(~core, return_distances=True, return_indices=False))
+        if core.any()
+        else np.full((h, w), 100.0, dtype=np.float32)
+    )
+
+    r_thick = max(3, round(0.015 * min(u_m.shape)))
+    thick_union = ndi.binary_opening(u_m > 0.8, structure=np.ones((2 * r_thick + 1, 2 * r_thick + 1)))
+
+    disagree = (
+        (np.abs(a_m - b_m) > 0.4)
+        & (u_m > 0.03)
+        & (u_m < 0.9)
+        & (dist_to_core >= 3)
+        & (~thick_union)
+    )
+    if not disagree.any():
+        return alpha
+
+    soft_disagree = np.clip(ndi.gaussian_filter(disagree.astype(np.float32), sigma=1.5), 0.0, 1.0)
+    return np.clip(alpha * (1.0 - 0.7 * soft_disagree), 0.0, 1.0).astype(np.float32)
+
+
+def score_result(
+    rgb: np.ndarray,
+    alpha: np.ndarray,
+    first_mask: np.ndarray | None,
+    stats: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Compute cutout quality metrics (fragment_count, area_ratio, halo_score, fringe_score, ok)."""
+    _, size = small_side(alpha.shape, target=800)
+    rgb_s = resize_f32(rgb, size)
+    a_s = resize_f32(alpha, size)
+    m_s = resize_f32(first_mask, size) if first_mask is not None else a_s
+
+    if stats is None:
+        stats = analyze(rgb_s, m_s)
+
+    # 1. fragment_count: connected components with alpha > 0.05 and area > 0.5% of the largest
+    lab, n = ndi.label(a_s > 0.05)
+    if n == 0:
+        fragment_count = 0
+    else:
+        sizes = np.bincount(lab.ravel())
+        sizes[0] = 0
+        max_frag = float(sizes.max())
+        fragment_count = int((sizes > 0.005 * max_frag).sum()) if max_frag > 0 else 0
+
+    # Detect group photos from thick cores (> 10% of largest thick core)
+    is_group = bool(stats.get("is_group", False))
+    if not is_group and (a_s > 0.5).any():
+        r_open = max(2, round(0.015 * min(a_s.shape)))
+        opened = ndi.binary_opening(a_s > 0.5, structure=np.ones((2 * r_open + 1, 2 * r_open + 1)))
+        c_lab, c_n = ndi.label(opened)
+        if c_n > 1:
+            c_sizes = np.bincount(c_lab.ravel())
+            c_sizes[0] = 0
+            if int((c_sizes >= 0.10 * float(c_sizes.max())).sum()) >= 2:
+                is_group = True
+
+    # 2. area_ratio: final alpha area / first mask area
+    final_area = float((a_s > 0.5).sum())
+    first_area = float((m_s > 0.5).sum())
+    if first_area <= 0.0:
+        area_ratio = 1.0 if final_area == 0.0 else 0.0
+    else:
+        area_ratio = final_area / first_area
+
+    # Soft band & solid core
+    soft = (a_s >= 0.05) & (a_s <= 0.9)
+    solid = a_s >= 0.9
+    if not solid.any():
+        solid = a_s > 0.5
+
+    nearest_idx = (
+        cast(np.ndarray, ndi.distance_transform_edt(~solid, return_distances=False, return_indices=True))
+        if solid.any()
+        else None
+    )
+
+    # 3. halo_score: mean luma of soft within 6px of subject minus mean luma of nearest solid (only if bg_luma > 0.55)
+    bg_luma = float(stats.get("bg_luma", 0.5))
+    halo_score = 0.0
+    if bg_luma > 0.55 and nearest_idx is not None:
+        near_subj = ndi.binary_dilation(a_s > 0.5, iterations=6)
+        soft_near = soft & near_subj
+        if soft_near.any():
+            lum = luma(rgb_s)
+            near_solid_lum = lum[nearest_idx[0], nearest_idx[1]]
+            halo_score = float(lum[soft_near].mean() - near_solid_lum[soft_near].mean())
+
+    # 4. fringe_score: share of soft pixels (0.05-0.9) whose colour_dist to nearest core > 0.30
+    fringe_score = 0.0
+    if soft.any() and nearest_idx is not None:
+        nearest_rgb = rgb_s[nearest_idx[0], nearest_idx[1]]
+        cdist = np.linalg.norm(rgb_s - nearest_rgb, axis=-1)
+        fringe_score = float((cdist[soft] > 0.30).mean())
+
+    frag_limit = 8 if is_group else 3
+    ok = (
+        fragment_count <= frag_limit
+        and 0.55 <= area_ratio <= 1.25
+        and halo_score <= 0.25
+        and fringe_score <= 0.12
+    )
+    return {
+        "fragment_count": fragment_count,
+        "area_ratio": round(area_ratio, 4),
+        "halo_score": round(halo_score, 4),
+        "fringe_score": round(fringe_score, 4),
+        "ok": ok,
+    }
 
 
 def finalize_edges(alpha: np.ndarray, feather: float, smooth: float, shift_edge: int) -> np.ndarray:
@@ -334,7 +616,7 @@ def refine_alpha_guided_strips(
 ) -> np.ndarray:
     """Refine upsampled float32 alpha in horizontal strips using full-res luminance as guide."""
     height, _ = alpha_full.shape
-    r = max(3, min(8, int(radius)))
+    r = max(3, min(8, radius))
     pad = r * 2
     out = alpha_full.copy()
     for y0 in range(0, height, strip_rows):
@@ -401,9 +683,9 @@ def compute_drop_shadow_alpha(
     offset_y: int = 12,
 ) -> np.ndarray:
     """Build a soft float32 drop-shadow mask from the subject alpha."""
-    op = max(0, min(60, int(opacity))) / 100.0
-    bl = max(10, min(60, int(blur)))
-    oy = max(0, min(40, int(offset_y)))
+    op = max(0, min(60, opacity)) / 100.0
+    bl = max(10, min(60, blur))
+    oy = max(0, min(40, offset_y))
     h, w = alpha.shape
     if op <= 0.0:
         return np.zeros_like(alpha, dtype=np.float32)
@@ -432,8 +714,8 @@ def frame_ecommerce_square(
     padding_percent: int = 8,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Crop cutout to its alpha bounding box, scale to fit inside padded square, and center."""
-    target = max(1000, min(4000, int(size)))
-    pad_pct = max(0, min(20, int(padding_percent)))
+    target = max(1000, min(4000, size))
+    pad_pct = max(0, min(20, padding_percent))
     ys, xs = np.where(alpha > 0.02)
     h, w = alpha.shape
     if len(xs) > 0 and len(ys) > 0:

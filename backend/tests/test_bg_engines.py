@@ -362,7 +362,8 @@ def test_ecommerce_preset_output_size_and_padding(monkeypatch: pytest.MonkeyPatc
     out_img = Image.open(io.BytesIO(resp.content))
     assert out_img.size == (1200, 1200)
     # 10% padding border at corner must match white background
-    assert tuple(out_img.convert("RGB").getpixel((5, 5))) == (255, 255, 255)
+    corner_px = np.asarray(out_img.convert("RGB"))[5, 5]
+    assert tuple(int(c) for c in corner_px) == (255, 255, 255)
 
 
 def test_drop_shadow_and_formats_with_icc(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -463,3 +464,295 @@ def test_png_flat_solid_color_composite_and_hex_validation(monkeypatch: pytest.M
         data={"tier": "pro", "export_format": "png_flat", "bg_color": "#fff"},
     )
     assert bad_short.status_code == 400
+
+
+def _make_subject_with_bag(width: int = 400, height: int = 400) -> tuple[bytes, bytes]:
+    yy, xx = np.mgrid[:height, :width]
+    ellipse = ((xx - 200) ** 2 / 100 ** 2 + (yy - 200) ** 2 / 130 ** 2) <= 1.0
+    bag = (xx >= 295) & (xx <= 330) & (yy >= 180) & (yy <= 220)
+    subj = ellipse | bag
+
+    rgb = np.full((height, width, 3), 235, dtype=np.uint8)
+    rgb[ellipse] = (80, 140, 200)
+    rgb[bag] = (20, 20, 25)
+    alpha_u8 = (subj.astype(np.uint8) * 255)
+
+    rgb_buf = io.BytesIO()
+    Image.fromarray(rgb, mode="RGB").save(rgb_buf, format="PNG")
+    alpha_buf = io.BytesIO()
+    Image.fromarray(alpha_u8, mode="L").save(alpha_buf, format="PNG")
+    return rgb_buf.getvalue(), alpha_buf.getvalue()
+
+
+def test_click_remove_removes_attached_bag() -> None:
+    orig_bytes, alpha_bytes = _make_subject_with_bag()
+    client = TestClient(app)
+    resp = client.post(
+        "/api/bg/click-remove",
+        files={
+            "file": ("orig.png", orig_bytes, "image/png"),
+            "alpha": ("alpha.png", alpha_bytes, "image/png"),
+        },
+        data={"selection": '{"x": 312, "y": 200}'},
+    )
+    assert resp.status_code == 200
+    assert resp.headers["content-type"] == "image/png"
+    assert resp.headers.get("x-click-remove-rejected") == "false"
+
+    out_img = Image.open(io.BytesIO(resp.content))
+    assert out_img.mode == "L"
+    assert out_img.size == (400, 400)
+    out_alpha = np.asarray(out_img, dtype=np.float32) / 255.0
+
+    # Bag area drops below 0.2 while ellipse center stays above 0.95
+    assert float(out_alpha[190:210, 305:320].mean()) < 0.2
+    assert float(out_alpha[200, 200]) > 0.95
+
+
+def test_click_remove_rejects_middle_of_subject() -> None:
+    orig_bytes, alpha_bytes = _make_subject_with_bag()
+    in_alpha = np.asarray(Image.open(io.BytesIO(alpha_bytes)), dtype=np.uint8)
+
+    client = TestClient(app)
+    resp = client.post(
+        "/api/bg/click-remove",
+        files={
+            "file": ("orig.png", orig_bytes, "image/png"),
+            "alpha": ("alpha.png", alpha_bytes, "image/png"),
+        },
+        data={"selection": '{"x": 200, "y": 200}'},
+    )
+    assert resp.status_code == 200
+    assert resp.headers.get("x-click-remove-rejected") == "true"
+
+    out_img = Image.open(io.BytesIO(resp.content))
+    assert out_img.mode == "L"
+    out_alpha = np.asarray(out_img, dtype=np.uint8)
+    assert np.array_equal(out_alpha, in_alpha)
+
+
+@pytest.mark.parametrize("tier", ["quick", "pro"])
+def test_remove_background_text_strips_wall_text_keeps_subject(
+    monkeypatch: pytest.MonkeyPatch, tier: Tier
+) -> None:
+    import cv2
+
+    h, w = 480, 600
+    yy, xx = np.mgrid[:h, :w]
+    body = ((xx - 260) ** 2 / 100 ** 2 + (yy - 310) ** 2 / 145 ** 2) < 1
+    head = ((xx - 260) ** 2 / 55 ** 2 + (yy - 140) ** 2 / 65 ** 2) < 1
+    subject = body | head
+
+    rgb = np.full((h, w, 3), 235, dtype=np.uint8)
+    rgb[body] = (40, 65, 115)
+    rgb[head] = (205, 155, 120)
+    cv2.putText(rgb, "STUDIO PRO", (390, 90), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (30, 30, 30), 3)
+    cv2.putText(rgb, "2026 SIGN", (20, 120), cv2.FONT_HERSHEY_SIMPLEX, 0.85, (35, 35, 35), 2)
+
+    buf = io.BytesIO()
+    Image.fromarray(rgb, mode="RGB").save(buf, format="PNG")
+    raw_bytes = buf.getvalue()
+
+    # Fake model mistakenly retains background wall text along with the person
+    text_pixels = (rgb.mean(axis=2) < 120) & ~subject
+    leaky_mask = np.clip(ndi.gaussian_filter((subject | text_pixels).astype(np.float32), 1.0), 0.0, 1.0)
+
+    def fake_leaky_segment(im: Image.Image, model: str, max_side: int) -> np.ndarray:
+        sw, sh = im.size
+        resized = Image.fromarray(leaky_mask, mode="F").resize((sw, sh), Image.Resampling.BILINEAR)
+        return np.clip(np.asarray(resized, dtype=np.float32), 0.0, 1.0)
+
+    monkeypatch.setattr(models, "segment", fake_leaky_segment)
+    monkeypatch.setattr(bg_engines, "available_ram_gb", lambda: 8.0)
+
+    res = process_background_removal(raw_bytes, tier=tier)
+    out = np.asarray(Image.open(io.BytesIO(res.image_bytes)))
+    out_alpha = out[..., 3] / 255.0
+
+    # Background text regions must be cleanly stripped while person stays solid
+    assert float(out_alpha[35:105, 385:585].max()) < 0.05
+    assert float(out_alpha[85:135, 15:195].max()) < 0.05
+    assert float(out_alpha[head].mean()) > 0.95
+    assert float(out_alpha[body].mean()) > 0.95
+
+
+@pytest.mark.parametrize(
+    "blob_rgb",
+    [
+        (0.95, 0.45, 0.70),   # pink
+        (0.15, 0.85, 0.25),   # green
+        (0.15, 0.40, 0.95),   # blue
+        (0.55, 0.55, 0.55),   # grey
+    ],
+)
+def test_remove_foreign_fringe_any_hue_blob(blob_rgb: tuple[float, float, float]) -> None:
+    from bg_engines.common import remove_foreign_fringe
+
+    h, w = 240, 240
+    yy, xx = np.mgrid[:h, :w]
+    subj = ((xx - 110) ** 2 / 55 ** 2 + (yy - 120) ** 2 / 75 ** 2) <= 1.0
+    blob = ((xx - 190) ** 2 + (yy - 120) ** 2) <= 10 ** 2  # ~314 px < 4% of subj (~12950 px)
+
+    rgb = np.full((h, w, 3), 0.90, dtype=np.float32)
+    rgb[subj] = (0.12, 0.14, 0.18)
+    rgb[blob] = blob_rgb
+
+    alpha = subj.astype(np.float32)
+    alpha[blob] = 0.65  # soft blob (< 0.9) next to subject
+
+    cleaned = remove_foreign_fringe(rgb, alpha, first_mask=alpha)
+    assert float(cleaned[blob].mean()) < 0.10
+    assert float(cleaned[120, 110]) > 0.98
+
+
+def test_cleanup_preserves_red_bangles_gold_ring_and_white_hat() -> None:
+    from bg_engines.common import (
+        apply_consensus,
+        keep_main_subject,
+        remove_background_text,
+        remove_foreign_fringe,
+        remove_specks,
+        restore_thick_regions,
+    )
+
+    h, w = 320, 320
+    yy, xx = np.mgrid[:h, :w]
+    body = ((xx - 160) ** 2 / 70 ** 2 + (yy - 210) ** 2 / 90 ** 2) <= 1.0
+    head = ((xx - 160) ** 2 / 35 ** 2 + (yy - 110) ** 2 / 42 ** 2) <= 1.0
+    hat = ((xx - 160) ** 2 / 48 ** 2 + (yy - 60) ** 2 / 24 ** 2) <= 1.0
+    red_bangles = (xx >= 100) & (xx <= 118) & (yy >= 190) & (yy <= 212)
+    gold_ring = ((xx - 205) ** 2 + (yy - 220) ** 2) <= 5 ** 2
+
+    subj = body | head | hat | red_bangles | gold_ring
+    rgb = np.full((h, w, 3), 0.85, dtype=np.float32)
+    rgb[body] = (0.10, 0.25, 0.45)
+    rgb[head] = (0.76, 0.56, 0.42)
+    rgb[hat] = (0.97, 0.97, 0.96)
+    rgb[red_bangles] = (0.92, 0.12, 0.15)
+    rgb[gold_ring] = (0.95, 0.78, 0.18)
+
+    alpha = subj.astype(np.float32)
+    first_mask = alpha.copy()
+    log: list[str] = []
+
+    out = restore_thick_regions(alpha, first_mask, log)
+    out = apply_consensus(out, first_mask, first_mask, first_mask, log)
+    out = remove_specks(out, 0.02)
+    out = keep_main_subject(out, rgb, 0.10, log)
+    out = remove_background_text(out, log)
+    out = remove_foreign_fringe(rgb, out, first_mask, log)
+
+    assert float(out[red_bangles].min()) > 0.95
+    assert float(out[gold_ring].min()) > 0.95
+    assert float(out[hat].mean()) > 0.95
+    assert float(out[head].mean()) > 0.95
+
+
+def test_consensus_removes_model_a_soft_region_keeps_model_b_thick_hat(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from bg_engines.engines.pro import ProEngine
+
+    h, w = 280, 280
+    yy, xx = np.mgrid[:h, :w]
+    body = ((xx - 140) ** 2 / 55 ** 2 + (yy - 180) ** 2 / 75 ** 2) <= 1.0
+    hat = ((xx - 140) ** 2 / 44 ** 2 + (yy - 75) ** 2 / 24 ** 2) <= 1.0
+    soft_outlier = ((xx - 225) ** 2 + (yy - 160) ** 2) <= 14 ** 2
+
+    rgb = np.full((h, w, 3), 235, dtype=np.uint8)
+    rgb[body] = (30, 60, 110)
+    rgb[hat] = (248, 248, 246)
+    rgb[soft_outlier] = (140, 150, 165)
+
+    mask_a = body.astype(np.float32)
+    mask_a[soft_outlier] = 0.65  # soft outlier only in primary model A
+    mask_b = (body | hat).astype(np.float32)  # thick hat only in person model B
+
+    def fake_consensus_seg(im: Image.Image, model: str, max_side: int) -> np.ndarray:
+        sw, sh = im.size
+        src = mask_b if model == "u2net_human_seg" else mask_a
+        return np.asarray(
+            Image.fromarray(src, mode="F").resize((sw, sh), Image.Resampling.BILINEAR),
+            dtype=np.float32,
+        )
+
+    monkeypatch.setattr(models, "segment", fake_consensus_seg)
+    monkeypatch.setattr("bg_engines.engines.pro.available_ram_gb", lambda: 8.0)
+
+    engine = ProEngine()
+    out = engine.run(Image.fromarray(rgb, mode="RGB"))
+    assert float(out.alpha[soft_outlier].mean()) < 0.25
+    assert float(out.alpha[hat].mean()) > 0.90
+
+
+def test_score_result_flags_fragments_and_passes_clean() -> None:
+    from bg_engines.common import score_result
+
+    h, w = 240, 240
+    yy, xx = np.mgrid[:h, :w]
+    main = ((xx - 120) ** 2 + (yy - 120) ** 2) <= 50 ** 2
+    rgb = np.full((h, w, 3), 0.90, dtype=np.float32)
+    rgb[main] = (0.15, 0.25, 0.45)
+
+    clean_alpha = main.astype(np.float32)
+    clean_score = score_result(rgb, clean_alpha, clean_alpha, {"bg_luma": 0.90, "is_group": False})
+    assert clean_score["fragment_count"] == 1
+    assert clean_score["ok"] is True
+
+    # Add 9 extra detached fragments (total 10 > limit 3)
+    frag_alpha = clean_alpha.copy()
+    for i in range(9):
+        cx = 20 + (i % 5) * 45
+        cy = 20 + (i // 5) * 195
+        frag = ((xx - cx) ** 2 + (yy - cy) ** 2) <= 8 ** 2
+        frag_alpha[frag] = 1.0
+    frag_score = score_result(rgb, frag_alpha, clean_alpha, {"bg_luma": 0.90, "is_group": False})
+    assert frag_score["fragment_count"] == 10
+    assert frag_score["ok"] is False
+
+
+def test_retry_runs_once_on_bad_initial_score(monkeypatch: pytest.MonkeyPatch) -> None:
+    h, w = 240, 240
+    yy, xx = np.mgrid[:h, :w]
+    subj = ((xx - 120) ** 2 + (yy - 120) ** 2) <= 55 ** 2
+    rgb = np.full((h, w, 3), 235, dtype=np.uint8)
+    rgb[subj] = (30, 60, 120)
+    buf = io.BytesIO()
+    Image.fromarray(rgb, mode="RGB").save(buf, format="PNG")
+    raw_bytes = buf.getvalue()
+
+    calls: list[str] = []
+
+    def fake_seg_retry(im: Image.Image, model: str, max_side: int) -> np.ndarray:
+        calls.append(model)
+        sw, sh = im.size
+        if len(calls) == 1:
+            # First run (quick): main circle + 9 spurious corner/edge blobs (>45% extra area so safe_step reverts, fragment_count=10 > 8 -> not ok)
+            sy, sx = np.mgrid[:sh, :sw]
+            m = (((sx - sw * 0.5) ** 2 + (sy - sh * 0.5) ** 2) <= (sw * 0.21) ** 2).astype(np.float32)
+            positions = [
+                (0.12, 0.12), (0.50, 0.10), (0.88, 0.12),
+                (0.10, 0.50),               (0.90, 0.50),
+                (0.12, 0.88), (0.50, 0.90), (0.88, 0.88),
+                (0.24, 0.24),
+            ]
+            for cx_f, cy_f in positions:
+                frag = ((sx - sw * cx_f) ** 2 + (sy - sh * cy_f) ** 2) <= (sw * 0.085) ** 2
+                m[frag] = 1.0
+            return m
+        # Retry (balanced): clean mask
+        s = np.asarray(
+            Image.fromarray(subj.astype(np.float32), mode="F").resize((sw, sh), Image.Resampling.BILINEAR),
+            dtype=np.float32,
+        )
+        return s
+
+    monkeypatch.setattr(models, "segment", fake_seg_retry)
+    monkeypatch.setattr(bg_engines, "available_ram_gb", lambda: 8.0)
+
+    res = process_background_removal(raw_bytes, tier="quick")
+    assert len(calls) == 2  # initial quick + exactly 1 retry (balanced)
+    assert res.tier_requested == "quick"
+    assert res.tier_used == "balanced"
+    assert res.score is not None and res.score["ok"] is True
+    assert any("retry:" in line for line in res.log)
