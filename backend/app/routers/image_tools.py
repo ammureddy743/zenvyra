@@ -57,7 +57,7 @@ _TIER_LOOKUP: dict[str, Tier] = {
     "portrait": "portrait",
     "pro": "pro",
     "ultra": "ultra",
-    **cast(dict[str, Tier], UI_TO_TIER),
+    **UI_TO_TIER,
     **LEGACY_MODEL_TO_TIER,
 }
 

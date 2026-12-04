@@ -39,7 +39,7 @@ class UpscaleJob:
             raise UpscaleCancelled("Image upscaling was cancelled.")
         with self.lock:
             self.stage = stage
-            self.progress = max(self.progress, min(98, int(progress)))
+            self.progress = max(self.progress, min(98, progress))
 
     def status_dict(self, queue_position: int) -> dict:
         now = time.time()
