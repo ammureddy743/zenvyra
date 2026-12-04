@@ -31,10 +31,14 @@ def _free_ram_gb() -> float:
         return 0.0
 
 
+_CACHED_MODELS = {_PRIMARY_MODEL, "u2net_human_seg"}
+
+
 def _session(name: str) -> Any:
     if name not in _SESSIONS:
-        keep_primary = _free_ram_gb() >= 2.0
-        if not keep_primary or name != _PRIMARY_MODEL:
+        ram = _free_ram_gb()
+        keep_primary = ram >= 2.0
+        if not keep_primary or (ram < 2.8 and name != _PRIMARY_MODEL) or name not in _CACHED_MODELS:
             free(keep_primary=keep_primary)
         import onnxruntime as ort
         from rembg import new_session
@@ -43,7 +47,7 @@ def _session(name: str) -> Any:
         opts.intra_op_num_threads = min(8, max(1, os.cpu_count() or 1))
         opts.inter_op_num_threads = 1
         opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-        low_ram = _free_ram_gb() < 2.0
+        low_ram = ram < 2.0
         opts.enable_cpu_mem_arena = not low_ram
         opts.enable_mem_pattern = True
         _SESSIONS[name] = new_session(name, sess_opts=opts)
@@ -51,10 +55,16 @@ def _session(name: str) -> Any:
 
 
 def free(keep_primary: bool = True) -> None:
-    """Drop transient sessions while retaining the configured primary with RAM headroom."""
-    keep = _PRIMARY_MODEL if keep_primary and _free_ram_gb() >= 2.0 else None
+    """Drop transient sessions while retaining cached models when RAM permits."""
+    ram = _free_ram_gb() if keep_primary else 0.0
+    if ram >= 2.8:
+        keep = _CACHED_MODELS
+    elif ram >= 2.0:
+        keep = {_PRIMARY_MODEL}
+    else:
+        keep = set()
     for name in list(_SESSIONS):
-        if name != keep:
+        if name not in keep:
             _SESSIONS.pop(name, None)
     gc.collect()
 

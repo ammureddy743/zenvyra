@@ -19,7 +19,7 @@ _checkpoint: ContextVar[Callable[[str], None] | None] = ContextVar("bg_checkpoin
 _cancel_check: ContextVar[Callable[[], bool] | None] = ContextVar("bg_cancel_check", default=None)
 _speed_lock = threading.Lock()
 _speed_samples: dict[tuple[str, str], list[float]] = {}
-_DEFAULT_SECONDS_PER_MP = {"quick": 5.0, "balanced": 8.0, "portrait": 10.0, "pro": 16.0, "ultra": 28.0}
+_DEFAULT_SECONDS_PER_MP = {"quick": 2.5, "balanced": 4.0, "portrait": 5.5, "pro": 7.0, "ultra": 14.0}
 
 
 @contextmanager

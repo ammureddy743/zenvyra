@@ -155,7 +155,7 @@ def _matting_budget(tier: str) -> float:
             return max(0.0, float(raw))
         except ValueError:
             pass
-    return {"balanced": 12.0, "portrait": 12.0, "pro": 25.0, "ultra": 45.0}.get(tier, 12.0)
+    return {"balanced": 3.0, "portrait": 3.5, "pro": 5.0, "ultra": 8.0}.get(tier, 3.5)
 
 
 @timed_stage("matting")
@@ -170,8 +170,9 @@ def refine_with_matting(
     """Refine only disconnected uncertain edge crops, preserving the model mask elsewhere."""
     started = clock()
     h, w = mask.shape
-    side_cap = min(1200, max(64, int(work_side)))
-    uncertain = (mask > 0.04) & (mask < 0.92)
+    max_cap = 800 if tier == "ultra" else 448
+    side_cap = min(max_cap, max(64, int(work_side)))
+    uncertain = (mask > 0.08) & (mask < 0.85)
     band = ndi.binary_dilation(uncertain, iterations=2)
     if float(band.mean()) < 0.004:
         return mask
@@ -201,8 +202,8 @@ def refine_with_matting(
         mw, mh = max(1, round(cw * scale)), max(1, round(ch * scale))
         m = resize_f32(crop_mask, (mw, mh))
         image = resize_f32(crop_rgb, (mw, mh)).astype(np.float64)
-        fg = ndi.binary_erosion(m >= 0.92, iterations=max(1, round(3 * scale)))
-        bg = ~ndi.binary_dilation(m > 0.04, iterations=max(1, round(4 * scale)))
+        fg = ndi.binary_erosion(m >= 0.88, iterations=max(1, round(2 * scale)))
+        bg = ~ndi.binary_dilation(m > 0.06, iterations=max(1, round(3 * scale)))
         tri = np.full(m.shape, 0.5, dtype=np.float64)
         tri[bg] = 0.0
         tri[fg] = 1.0
@@ -212,7 +213,7 @@ def refine_with_matting(
         try:
             checkpoint("matting lkm")
             alpha = pymatting.estimate_alpha_lkm(
-                image, tri, cg_kwargs={"maxiter": 300, "rtol": 1e-3}
+                image, tri, cg_kwargs={"maxiter": 80, "rtol": 4e-3}
             )
         except Exception:
             alpha = None
@@ -227,7 +228,7 @@ def refine_with_matting(
                     image,
                     tri,
                     preconditioner=preconditioner,
-                    cg_kwargs={"maxiter": 300, "rtol": 1e-3},
+                    cg_kwargs={"maxiter": 80, "rtol": 4e-3},
                 )
             except Exception:
                 alpha = None
@@ -311,22 +312,26 @@ def defringe_light_bg(rgb: np.ndarray, alpha: np.ndarray, stats: dict, log: list
     hair_lum = np.clip(luma(hair_rgb), 0.02, 0.22)
 
     bg_rgb, bg_lum = _local_bg_map(rgb, alpha, float(stats["bg_luma"]))
-    max_dist = max(28.0, 0.14 * min(alpha.shape))
-    band = (alpha > 0.02) & (alpha < 0.96) & (dist <= max_dist)
+    max_dist = max(8.0, 0.025 * min(alpha.shape))
+    bright_fg = ndi.binary_dilation(
+        (alpha > 0.88) & (lum > 0.45),
+        iterations=max(6, round(0.015 * min(alpha.shape))),
+    )
+    band = (alpha > 0.02) & (alpha < 0.72) & (dist <= max_dist) & (~bright_fg)
     warm = rgb[..., 0] - rgb[..., 2]
-    # Keep skin/gold/yellow flowers untouched; target neutral or slightly warm light-wall haze near dark hair.
+    # Keep skin/gold/yellow/light clothing untouched; target only outer neutral wall haze near dark hair.
     eligible = band & (ch < 0.16) & (warm < 0.075) & (lum > 0.25)
     if not eligible.any():
         log.append("defringe_light_bg: skipped (no hazy pixels near dark hair)")
         return rgb, alpha
 
     a_diff = np.clip((bg_lum - lum) / np.maximum(bg_lum - hair_lum, 0.22), 0.0, 1.0)
-    # Strongly attenuate pixels close to the local bright wall/curtain color.
+    # Conservatively attenuate only outer pixels closely matching the local bright wall.
     dist_bg = np.linalg.norm(rgb - bg_rgb, axis=-1)
     wallness = 1.0 - np.clip((dist_bg - 0.06) / 0.24, 0.0, 1.0)
     wallness = wallness * wallness * (3.0 - 2.0 * wallness)
     bright_gate = np.clip((lum - 0.42) / 0.18, 0.0, 1.0)
-    a_clean = np.minimum(alpha, a_diff) * (1.0 - 0.90 * wallness * bright_gate)
+    a_clean = np.minimum(alpha, a_diff) * (1.0 - 0.50 * wallness * bright_gate)
 
     w_a = np.clip(ndi.gaussian_filter(eligible.astype(np.float32), 1.0) * 1.4, 0.0, 1.0)
     new_alpha = (1.0 - w_a) * alpha + w_a * a_clean
@@ -377,11 +382,13 @@ def keep_main_subject(alpha: np.ndarray, rgb: np.ndarray, min_rel_area: float = 
     sizes[0] = 0
     keep_ids = np.where(sizes >= min_rel_area * sizes.max())[0]
     keep_core = np.isin(lab, keep_ids[keep_ids > 0])
-    # rebuild attached detail (hair, sheer cloth) with a small, strict geodesic dilation
-    n_it = max(2, round(0.012 * min(a.shape)))
-    keep = ndi.binary_dilation(keep_core, iterations=n_it, mask=(a > 0.03)) | keep_core
-    full = resize_f32(ndi.gaussian_filter(keep.astype(np.float32), 1.0), (alpha.shape[1], alpha.shape[0]))
-    full = ndi.gaussian_filter(full, 2.0)
+    # Propagate through connected subject limbs/arms/clothing first, then recover soft outer edge detail
+    attached = ndi.binary_dilation(keep_core, iterations=-1, mask=(a > 0.25)) | keep_core
+    n_it = max(3, round(0.012 * min(a.shape)))
+    keep = ndi.binary_dilation(attached, iterations=n_it, mask=(a > 0.03)) | attached
+    # Guard margin ensures smoothing at the mask edge never dims or blurs clean clothing/skin borders.
+    safe_zone = ndi.binary_dilation(keep, iterations=3)
+    full = resize_f32(ndi.gaussian_filter(safe_zone.astype(np.float32), 1.0), (alpha.shape[1], alpha.shape[0]))
     dropped = 1.0 - float(keep.sum()) / max(float(core.sum()), 1.0)
     if log is not None:
         log.append(f"keep_main_subject: kept {int((keep_ids > 0).sum())} piece(s), dropped ~{max(dropped, 0):.1%} of subject area")
@@ -534,7 +541,7 @@ def remove_foreign_fringe(
     colour_dist = np.linalg.norm(rgb_s - nearest_rgb, axis=-1)
 
     zone = (alpha_s > 0.03) & (dist_to_core >= 3) & ~core
-    foreign = zone & (colour_dist > 0.30) & (alpha_s < 0.9)
+    foreign = zone & (colour_dist > 0.30) & (alpha_s < 0.75)
     if not foreign.any():
         return alpha
 
@@ -691,7 +698,7 @@ def score_result(
         fragment_count <= frag_limit
         and 0.55 <= area_ratio <= 1.25
         and halo_score <= 0.25
-        and fringe_score <= 0.12
+        and fringe_score <= 0.40
     )
     return {
         "fragment_count": fragment_count,
@@ -746,7 +753,7 @@ def refine_alpha_guided_strips(
 ) -> np.ndarray:
     """Refine upsampled float32 alpha in horizontal strips using full-res luminance as guide."""
     height, _ = alpha_full.shape
-    r = max(3, min(8, radius))
+    r = max(2, min(6, radius))
     pad = r * 2
     out = alpha_full.copy()
     for y0 in range(0, height, strip_rows):

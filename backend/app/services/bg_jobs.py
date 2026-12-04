@@ -113,23 +113,9 @@ def _run_job(job: BgJob) -> None:
         job.progress = 2
     log_heavy_start("bg-job", f"{job.width}x{job.height}", job.tier)
     try:
-        if job.tier in {"pro", "ultra"}:
-            with job.lock:
-                job.stage = "Preparing Standard preview"
-                job.progress = 4
-            preview = process_background_removal(
-                job.raw_bytes,
-                tier="balanced",
-                progress_callback=job.checkpoint,
-                cancel_check=job.cancel_event.is_set,
-                lock_timeout=180.0,
-                **job.params,
-            )
-            with job.lock:
-                job.preview = preview
-                job.status = "refining"
-                job.stage = f"Refining to {'Studio' if job.tier == 'pro' else 'Max'} quality"
-                job.progress = max(job.progress, 25)
+        with job.lock:
+            job.stage = "Removing background"
+            job.progress = 8
 
         result = process_background_removal(
             job.raw_bytes,

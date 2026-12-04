@@ -51,7 +51,7 @@ class ProEngine(Engine):
     min_ram_gb = 1.8
     primary_model = "isnet-general-use"
     max_model_side = 1280
-    matting_side = 900
+    matting_side = 640
 
     def build_union(
         self, img: Image.Image, log: list[str]
@@ -111,7 +111,7 @@ class ProEngine(Engine):
         alpha = safe_step("consensus", alpha, lambda a: apply_consensus(a, mask_a, mask_b, union, log), 0.04, log)
         alpha = restore_thick_regions(alpha, union, log)           # hat / white dress safety net
         alpha = safe_step("remove_specks", alpha, lambda a: remove_specks(a, 0.02), 0.10, log)
-        alpha = safe_step("keep_main_subject", alpha, lambda a: keep_main_subject(a, rgb, 0.10, log), 0.35, log)
+        alpha = safe_step("keep_main_subject", alpha, lambda a: keep_main_subject(a, rgb, 0.05, log), 0.35, log)
         rgb, alpha = defringe_light_bg(rgb, alpha, stats, log)
         alpha = safe_step("remove_foreign_fringe", alpha, lambda a: remove_foreign_fringe(rgb, a, union, log), 0.05, log)
         rgb = decontaminate(rgb, alpha)

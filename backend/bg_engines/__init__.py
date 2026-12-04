@@ -47,7 +47,7 @@ ExportFormat = Literal["png", "png_flat", "jpg", "jpeg", "webp", "tiff", "mask"]
 STRIP_ROWS = 1024
 TIER_WORK_SIDE: dict[str, int] = {
     "quick": 1600,
-    "balanced": 1800,
+    "balanced": 1280,
     "portrait": 1024,
     "pro": 1280,
     "ultra": 2048,
@@ -463,14 +463,14 @@ def process_background_removal(
         img_u8 = np.asarray(img, dtype=np.uint8)
         alpha_full = timed("full_resolution_upsample", resize_f32, refined_work, (width, height))
         scale_ratio = max(width, height) / float(max(1, work_side_used))
-        gf_radius = max(3, min(8, round(4.0 * scale_ratio)))
+        gf_radius = max(2, min(5, round(2.5 * scale_ratio)))
         alpha_refined = timed(
             "guided_filter",
             refine_alpha_guided_strips,
             img_u8,
             alpha_full,
             radius=gf_radius,
-            eps=1.5e-4,
+            eps=5e-5,
             strip_rows=STRIP_ROWS,
         )
         alpha = finalize_edges(alpha_refined, feather, smooth, shift_edge)
