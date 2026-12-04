@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import numpy as np
+import cv2
 from PIL import Image
 
 from .. import models
@@ -8,6 +9,7 @@ from ..common import (analyze, apply_consensus, available_ram_gb, decontaminate,
                       keep_main_subject, refine_with_matting, remove_foreign_fringe, remove_specks,
                       restore_thick_regions, safe_step)
 from .base import Engine, EngineOutput
+from ..runtime import timed
 
 
 class ProEngine(Engine):
@@ -18,8 +20,8 @@ class ProEngine(Engine):
     label = "Pro Quality (Recommended)"
     min_ram_gb = 1.8
     primary_model = "isnet-general-use"
-    max_model_side = 1536
-    matting_side = 1600
+    max_model_side = 1280
+    matting_side = 900
 
     def build_union(
         self, img: Image.Image, log: list[str]
@@ -33,6 +35,40 @@ class ProEngine(Engine):
             log.append("union: skipped person model (low RAM)")
             return union, used, a, None
         try:
+            preview = img.copy()
+            preview.thumbnail((512, 512), Image.Resampling.LANCZOS)
+            b_preview = models.segment(preview, "u2net_human_seg", 512)
+            a_preview = np.asarray(
+                Image.fromarray(a.astype(np.float32), mode="F").resize(
+                    preview.size, Image.Resampling.BICUBIC
+                ),
+                dtype=np.float32,
+            )
+            area_a_preview = float((a_preview > 0.5).mean())
+            area_b_preview = float((b_preview > 0.5).mean())
+            face_found = False
+            try:
+                cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+                detector = cv2.CascadeClassifier(cascade_path)
+                preview_rgb = np.asarray(preview.convert("RGB"), dtype=np.uint8)
+                faces = detector.detectMultiScale(
+                    cv2.cvtColor(preview_rgb, cv2.COLOR_RGB2GRAY),
+                    scaleFactor=1.15,
+                    minNeighbors=4,
+                    minSize=(18, 18),
+                )
+                face_found = len(faces) > 0
+            except Exception:
+                face_found = False
+
+            run_full_person = face_found or (
+                area_b_preview > 0 and area_a_preview < 0.60 * area_b_preview
+            )
+            if not run_full_person:
+                models.free()
+                log.append("union: skipped full person model (preview found no face and masks agree)")
+                return union, used, a, None
+
             b = models.segment(img, "u2net_human_seg", 1024)
             models.free()
             area_a, area_b = float((a > 0.5).mean()), float((b > 0.5).mean())
@@ -49,10 +85,12 @@ class ProEngine(Engine):
     def run(self, img: Image.Image) -> EngineOutput:
         log: list[str] = []
         rgb = np.asarray(img.convert("RGB"), dtype=np.float32) / 255.0
-        union, used, mask_a, mask_b = self.build_union(img, log)
-        stats = analyze(rgb, union)
+        union, used, mask_a, mask_b = timed("union", self.build_union, img, log)
+        from ..common import resize_f32
+        _, preview_size = (1.0, (min(640, rgb.shape[1]), min(640, rgb.shape[0])))
+        stats = analyze(resize_f32(rgb, preview_size), resize_f32(union, preview_size))
         log.append(f"analysis: {stats}")
-        alpha = refine_with_matting(rgb, union, work_side=self.matting_side)
+        alpha = refine_with_matting(rgb, union, work_side=self.matting_side, tier=self.tier, log=log)
         alpha = safe_step("consensus", alpha, lambda a: apply_consensus(a, mask_a, mask_b, union, log), 0.04, log)
         alpha = restore_thick_regions(alpha, union, log)           # hat / white dress safety net
         alpha = safe_step("remove_specks", alpha, lambda a: remove_specks(a, 0.02), 0.10, log)

@@ -2,7 +2,7 @@ from io import BytesIO
 import json
 import logging
 
-from fastapi import APIRouter, File, Form, HTTPException, Response, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.concurrency import run_in_threadpool
 import numpy as np
 from PIL import Image, ImageOps
@@ -14,6 +14,14 @@ from bg_engines.click_edit import click_remove
 from bg_engines.common import free_memory
 from bg_engines.engines import ENGINES
 from bg_engines.stages import STAGES
+from bg_engines.runtime import estimate_seconds
+from app.services.bg_jobs import (
+    BgJobQueueFull,
+    BgJobRateLimited,
+    cancel_job,
+    get_job,
+    submit_job,
+)
 
 logger = logging.getLogger("zenvyra.api.bg_studio")
 router = APIRouter(prefix="/api/bg", tags=["Background Studio"])
@@ -23,6 +31,126 @@ router = APIRouter(prefix="/api/bg", tags=["Background Studio"])
 async def list_bg_stages():
     """Return photographer-facing stage metadata for Background Remover."""
     return STAGES
+
+
+def _job_owner(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for", "").split(",", 1)[0].strip()
+    return forwarded or (request.client.host if request.client else "unknown")
+
+
+@router.post("/process")
+async def create_bg_job(
+    request: Request,
+    file: UploadFile = File(...),
+    tier: str = Form("pro"),
+    bg_color: str = Form("#ffffff"),
+    feather: float = Form(0.0),
+    smooth: float = Form(0.0),
+    shift_edge: int = Form(0),
+    hair_detail: int = Form(50),
+    drop_shadow: bool = Form(False),
+    shadow_opacity: int = Form(25),
+    shadow_blur: int = Form(30),
+    shadow_offset_y: int = Form(12),
+    ecommerce: bool = Form(False),
+    ecommerce_size: int = Form(2000),
+    ecommerce_padding: int = Form(8),
+    ecommerce_bg: str | None = Form(None),
+    keep_icc: bool = Form(True),
+):
+    if tier not in {s["id"] for s in STAGES}:
+        raise HTTPException(status_code=422, detail="Unsupported background-removal stage.")
+    raw = await read_and_validate_bg_image(file)
+    try:
+        with Image.open(BytesIO(raw)) as source:
+            oriented = ImageOps.exif_transpose(source)
+            width, height = oriented.size
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid image file.") from exc
+    params = {
+        "bg_color": bg_color,
+        "feather": max(0.0, min(feather, 20.0)),
+        "smooth": max(0.0, min(smooth, 10.0)),
+        "shift_edge": max(-10, min(shift_edge, 10)),
+        "hair_detail": max(0, min(hair_detail, 100)),
+        "drop_shadow": drop_shadow,
+        "shadow_opacity": max(0, min(shadow_opacity, 60)),
+        "shadow_blur": max(10, min(shadow_blur, 60)),
+        "shadow_offset_y": max(0, min(shadow_offset_y, 40)),
+        "ecommerce": ecommerce,
+        "ecommerce_size": max(1000, min(ecommerce_size, 4000)),
+        "ecommerce_padding": max(0, min(ecommerce_padding, 20)),
+        "ecommerce_bg": ecommerce_bg,
+        "keep_icc": keep_icc,
+        "export_format": "png",
+    }
+    try:
+        job = submit_job(raw, tier, params, _job_owner(request), width, height)
+    except BgJobRateLimited as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+    except BgJobQueueFull as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    estimate, measured = estimate_seconds(tier, width * height)
+    return {
+        "job_id": job.id,
+        "status": "queued",
+        "estimated_seconds": round(estimate),
+        "estimate_measured": measured,
+    }
+
+
+@router.get("/jobs/{job_id}")
+async def read_bg_job(job_id: str, request: Request):
+    job, queue_position = get_job(job_id, _job_owner(request))
+    if job is None:
+        raise HTTPException(status_code=404, detail="Background-removal job not found.")
+    return job.status_dict(queue_position)
+
+
+@router.post("/jobs/{job_id}/cancel")
+async def stop_bg_job(job_id: str, request: Request):
+    job = cancel_job(job_id, _job_owner(request))
+    if job is None:
+        raise HTTPException(status_code=404, detail="Background-removal job not found.")
+    job.cancel_event.set()
+    return {"job_id": job_id, "cancel_requested": True}
+
+
+@router.get("/jobs/{job_id}/result")
+async def bg_job_result(
+    job_id: str,
+    request: Request,
+    variant: str = Query("final", pattern="^(preview|final)$"),
+):
+    job, _ = get_job(job_id, _job_owner(request))
+    if job is None:
+        raise HTTPException(status_code=404, detail="Background-removal job not found.")
+    result = job.preview if variant == "preview" else job.result
+    if result is None:
+        raise HTTPException(status_code=425, detail="Requested result is not ready.")
+    headers = {
+        "X-Timing": result.timing_header,
+        "X-Tier-Used": result.tier_used,
+        "X-Original-Width": str(result.width),
+        "X-Original-Height": str(result.height),
+        "X-Processing-Ms": str(result.processing_ms),
+        "Cache-Control": "no-store",
+    }
+    if result.quality_warning:
+        headers["X-Quality-Warning"] = result.quality_warning
+    return Response(result.image_bytes, media_type=result.content_type, headers=headers)
+
+
+@router.get("/estimate")
+async def estimate_bg_time(
+    width: int = Query(..., ge=1),
+    height: int = Query(..., ge=1),
+    tier: str = Query("pro"),
+):
+    if tier not in {s["id"] for s in STAGES}:
+        raise HTTPException(status_code=422, detail="Unsupported background-removal stage.")
+    estimate, measured = estimate_seconds(tier, width * height)
+    return {"estimated_seconds": round(estimate), "measured": measured}
 
 
 def _suggest_stage_sync(raw_bytes: bytes) -> dict[str, str]:

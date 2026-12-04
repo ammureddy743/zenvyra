@@ -185,6 +185,7 @@ async def remove_background(
     extra = {
         "X-Model-Used": result.model_used,
         "X-Tier-Used": result.tier_used,
+        "X-Timing": result.timing_header,
     }
     if result.quality_warning:
         extra["X-Quality-Warning"] = result.quality_warning

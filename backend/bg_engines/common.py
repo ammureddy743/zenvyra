@@ -3,11 +3,14 @@ from __future__ import annotations
 
 import gc
 import os
+import time
 from typing import Any, Callable, cast
 
 import numpy as np
 from PIL import Image
 from scipy import ndimage as ndi  # pyrefly: ignore[untyped-import]
+
+from .runtime import checkpoint, timed_stage
 
 
 # ----------------------------------------------------------------------------- basics
@@ -88,6 +91,7 @@ def safe_step(
 
 
 # ----------------------------------------------------------------------------- analysis
+@timed_stage("analysis")
 def analyze(rgb: np.ndarray, mask: np.ndarray) -> dict:
     """Cheap facts about the photo that drive adaptive steps."""
     lum = luma(rgb)
@@ -104,35 +108,143 @@ def analyze(rgb: np.ndarray, mask: np.ndarray) -> dict:
 
 
 # ----------------------------------------------------------------------------- matting
-def refine_with_matting(rgb: np.ndarray, mask: np.ndarray, work_side: int = 1400) -> np.ndarray:
-    """Closed-form matting on the uncertain band. Falls back to the model mask if unavailable."""
+def _uncertain_boxes(band: np.ndarray, merge_gap: int = 64, max_boxes: int = 12) -> list[tuple[int, int, int, int]]:
+    labels, count = ndi.label(band)
+    boxes: list[list[int]] = []
+    for sl in ndi.find_objects(labels, max_label=count):
+        if sl is not None:
+            boxes.append([sl[1].start, sl[0].start, sl[1].stop, sl[0].stop])
+
+    def gap(a: list[int], b: list[int]) -> float:
+        dx = max(0, a[0] - b[2], b[0] - a[2])
+        dy = max(0, a[1] - b[3], b[1] - a[3])
+        return float((dx * dx + dy * dy) ** 0.5)
+
+    while len(boxes) > 1:
+        best: tuple[float, int, int] | None = None
+        for i in range(len(boxes)):
+            for j in range(i + 1, len(boxes)):
+                d = gap(boxes[i], boxes[j])
+                if d < merge_gap and (best is None or d < best[0]):
+                    best = (d, i, j)
+        if best is None:
+            break
+        _, i, j = best
+        boxes[i] = [
+            min(boxes[i][0], boxes[j][0]), min(boxes[i][1], boxes[j][1]),
+            max(boxes[i][2], boxes[j][2]), max(boxes[i][3], boxes[j][3]),
+        ]
+        boxes.pop(j)
+
+    while len(boxes) > max_boxes:
+        closest = min(
+            ((gap(boxes[i], boxes[j]), i, j) for i in range(len(boxes)) for j in range(i + 1, len(boxes))),
+            key=lambda x: x[0],
+        )
+        _, i, j = closest
+        boxes[i] = [min(boxes[i][0], boxes[j][0]), min(boxes[i][1], boxes[j][1]),
+                    max(boxes[i][2], boxes[j][2]), max(boxes[i][3], boxes[j][3])]
+        boxes.pop(j)
+    return [tuple(box) for box in boxes]
+
+
+def _matting_budget(tier: str) -> float:
+    raw = os.getenv("BG_MATTING_BUDGET_S")
+    if raw is not None:
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            pass
+    return {"balanced": 12.0, "portrait": 12.0, "pro": 25.0, "ultra": 45.0}.get(tier, 12.0)
+
+
+@timed_stage("matting")
+def refine_with_matting(
+    rgb: np.ndarray,
+    mask: np.ndarray,
+    work_side: int = 900,
+    tier: str = "pro",
+    log: list[str] | None = None,
+    clock: Callable[[], float] = time.perf_counter,
+) -> np.ndarray:
+    """Refine only disconnected uncertain edge crops, preserving the model mask elsewhere."""
+    started = clock()
+    h, w = mask.shape
+    side_cap = min(1200, max(64, int(work_side)))
+    uncertain = (mask > 0.04) & (mask < 0.92)
+    band = ndi.binary_dilation(uncertain, iterations=2)
+    if float(band.mean()) < 0.004:
+        return mask
+    boxes = _uncertain_boxes(band)
+    if not boxes:
+        return mask
     try:
         import pymatting
     except Exception:
         return mask
-    h, w = mask.shape
-    s = min(1.0, work_side / float(max(h, w)))
-    size = (max(1, round(w * s)), max(1, round(h * s)))
-    m = resize_f32(mask, size)
-    img = resize_f32(rgb, size).astype(np.float64)
-    r_in = max(3, round(0.012 * min(m.shape)))
-    r_out = max(4, round(0.016 * min(m.shape)))
-    fg = ndi.binary_erosion(m >= 0.92, iterations=r_in)
-    bg = ~ndi.binary_dilation(m > 0.04, iterations=r_out)
-    tri = np.full(m.shape, 0.5, dtype=np.float64)
-    tri[bg] = 0.0
-    tri[fg] = 1.0
-    unknown = float((tri == 0.5).mean())
-    if not fg.any() or not bg.any() or unknown <= 0 or unknown > 0.6:
-        return mask
-    try:
-        a = pymatting.estimate_alpha_cf(
-            img, tri, preconditioner=pymatting.jacobi, cg_kwargs={"maxiter": 2500, "rtol": 3e-4}
-        )
-    except Exception:
-        return mask
-    a = np.clip(a, 0, 1).astype(np.float32)
-    return resize_f32(a, (w, h))
+
+    budget = _matting_budget(tier)
+    refined = mask.copy()
+    budget_hit = False
+    for x0, y0, x1, y1 in boxes:
+        checkpoint("matting crop")
+        if clock() - started >= budget:
+            budget_hit = True
+            break
+        x0, y0 = max(0, x0 - 32), max(0, y0 - 32)
+        x1, y1 = min(w, x1 + 32), min(h, y1 + 32)
+        crop_mask = mask[y0:y1, x0:x1]
+        crop_band = band[y0:y1, x0:x1]
+        crop_rgb = rgb[y0:y1, x0:x1]
+        ch, cw = crop_mask.shape
+        scale = min(1.0, side_cap / float(max(ch, cw)))
+        mw, mh = max(1, round(cw * scale)), max(1, round(ch * scale))
+        m = resize_f32(crop_mask, (mw, mh))
+        image = resize_f32(crop_rgb, (mw, mh)).astype(np.float64)
+        fg = ndi.binary_erosion(m >= 0.92, iterations=max(1, round(3 * scale)))
+        bg = ~ndi.binary_dilation(m > 0.04, iterations=max(1, round(4 * scale)))
+        tri = np.full(m.shape, 0.5, dtype=np.float64)
+        tri[bg] = 0.0
+        tri[fg] = 1.0
+        if not fg.any() or not bg.any():
+            continue
+        alpha = None
+        try:
+            checkpoint("matting lkm")
+            alpha = pymatting.estimate_alpha_lkm(
+                image, tri, cg_kwargs={"maxiter": 300, "rtol": 1e-3}
+            )
+        except Exception:
+            alpha = None
+        if clock() - started >= budget:
+            budget_hit = True
+            break
+        if alpha is None and max(m.shape) < 400:
+            try:
+                checkpoint("matting cf")
+                preconditioner = pymatting.ichol if max(m.shape) < 256 else pymatting.jacobi
+                alpha = pymatting.estimate_alpha_cf(
+                    image,
+                    tri,
+                    preconditioner=preconditioner,
+                    cg_kwargs={"maxiter": 300, "rtol": 1e-3},
+                )
+            except Exception:
+                alpha = None
+        if clock() - started >= budget:
+            budget_hit = True
+            break
+        if alpha is None:
+            continue
+        alpha = np.clip(np.asarray(alpha, dtype=np.float32), 0.0, 1.0)
+        alpha_crop = resize_f32(alpha, (cw, ch)) if alpha.shape != (ch, cw) else alpha
+        view = refined[y0:y1, x0:x1]
+        view[crop_band] = alpha_crop[crop_band]
+        del image, m, alpha_crop, alpha
+
+    if budget_hit and log is not None:
+        log.append("matting budget hit")
+    return refined
 
 
 def _local_bg_map(rgb: np.ndarray, alpha: np.ndarray, fallback_luma: float) -> tuple[np.ndarray, np.ndarray]:
@@ -158,6 +270,7 @@ def _local_bg_map(rgb: np.ndarray, alpha: np.ndarray, fallback_luma: float) -> t
 
 
 # ----------------------------------------------------------------------------- colour cleanup
+@timed_stage("decontaminate")
 def decontaminate(rgb: np.ndarray, alpha: np.ndarray, strength: float = 0.85) -> np.ndarray:
     """Edge pixels unmix background spill and blend toward nearest solid subject colour."""
     solid = alpha > 0.96
@@ -173,6 +286,7 @@ def decontaminate(rgb: np.ndarray, alpha: np.ndarray, strength: float = 0.85) ->
     return ((1.0 - w[..., None]) * rgb + w[..., None] * nearest).astype(np.float32)
 
 
+@timed_stage("defringe")
 def defringe_light_bg(rgb: np.ndarray, alpha: np.ndarray, stats: dict, log: list[str]):
     """Dark hair/edges over a LIGHT wall: local background unmix + difference matting. Skips itself otherwise."""
     if not (stats["bg_luma"] > 0.50 and stats["edge_luma"] < 0.55):
@@ -223,21 +337,32 @@ def defringe_light_bg(rgb: np.ndarray, alpha: np.ndarray, stats: dict, log: list
 
 
 # ----------------------------------------------------------------------------- object cleanup
+@timed_stage("remove_specks")
 def remove_specks(alpha: np.ndarray, rel: float = 0.02) -> np.ndarray:
     """Drop small detached fragments (<rel of the largest piece)."""
-    lab, n = ndi.label(alpha > 0.05)
+    _, size = small_side(alpha.shape, target=640)
+    preview = resize_f32(alpha, size)
+    lab, n = ndi.label(preview > 0.05)
     if n <= 1:
         return alpha
     sizes = np.bincount(lab.ravel())
     sizes[0] = 0
     keep = sizes >= rel * sizes.max()
     keep[0] = False
-    return alpha * keep[lab]
+    keep_small = keep[lab].astype(np.uint8) * 255
+    keep_full = np.asarray(
+        Image.fromarray(keep_small, mode="L").resize(
+            (alpha.shape[1], alpha.shape[0]), Image.Resampling.NEAREST
+        ),
+        dtype=np.uint8,
+    ) > 0
+    return alpha * keep_full
 
 
+@timed_stage("keep_main_subject")
 def keep_main_subject(alpha: np.ndarray, rgb: np.ndarray, min_rel_area: float = 0.10, log: list[str] | None = None):
     """Keep the main subject(s); drop signs, text, shelves and other leftovers. Group photos keep everyone."""
-    s, size = small_side(alpha.shape)
+    s, size = small_side(alpha.shape, target=640)
     a = resize_f32(alpha, size)
     img = resize_f32(rgb, size)
     core = a > 0.5
@@ -313,9 +438,10 @@ def remove_background_text(
     return np.clip(alpha * keep_full, 0.0, 1.0).astype(np.float32)
 
 
+@timed_stage("restore_thick_regions")
 def restore_thick_regions(alpha: np.ndarray, union_mask: np.ndarray, log: list[str]) -> np.ndarray:
     """Cleanup steps must never delete thick parts (white hat, white dress). Restore them from the mask."""
-    s, size = small_side(alpha.shape)
+    s, size = small_side(alpha.shape, target=640)
     a = resize_f32(alpha, size)
     m = resize_f32(union_mask, size)
     r = max(3, round(0.015 * min(m.shape)))
@@ -375,6 +501,7 @@ def _detect_face_ellipse(rgb_s: np.ndarray, alpha_s: np.ndarray) -> np.ndarray:
     return (((xx - cx) / rx) ** 2 + ((yy - cy) / ry) ** 2) <= 1.0
 
 
+@timed_stage("remove_foreign_fringe")
 def remove_foreign_fringe(
     rgb: np.ndarray,
     alpha: np.ndarray,
@@ -575,6 +702,7 @@ def score_result(
     }
 
 
+@timed_stage("finalize_edges")
 def finalize_edges(alpha: np.ndarray, feather: float, smooth: float, shift_edge: int) -> np.ndarray:
     """UI sliders (Feather / Smooth / Shift Edge)."""
     out = alpha

@@ -20,7 +20,7 @@ class UltraEngine(ProEngine):
     fallback = "pro"
     primary_model = "birefnet-general"
     max_model_side = 2048
-    matting_side = 2200
+    matting_side = 1200
 
     def run(self, img: Image.Image) -> EngineOutput:
         try:

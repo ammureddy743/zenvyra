@@ -21,9 +21,13 @@ class PortraitEngine(Engine):
         rgb = np.asarray(img.convert("RGB"), dtype=np.float32) / 255.0
         mask = models.segment(img, "u2net_human_seg", 1024)
         models.free()
-        stats = analyze(rgb, mask)
+        _, preview_size = (1.0, (min(640, rgb.shape[1]), min(640, rgb.shape[0])))
+        from ..common import resize_f32
+        rgb_preview = resize_f32(rgb, preview_size)
+        mask_preview = resize_f32(mask, preview_size)
+        stats = analyze(rgb_preview, mask_preview)
         log.append(f"analysis: {stats}")
-        alpha = refine_with_matting(rgb, mask, work_side=1400)
+        alpha = refine_with_matting(rgb, mask, work_side=768, tier=self.tier, log=log)
         alpha = safe_step("remove_specks", alpha, lambda a: remove_specks(a, 0.02), 0.10, log)
         alpha = safe_step("keep_main_subject", alpha, lambda a: keep_main_subject(a, rgb, 0.10, log), 0.35, log)
         rgb, alpha = defringe_light_bg(rgb, alpha, stats, log)   # skips itself when not needed

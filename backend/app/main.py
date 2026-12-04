@@ -10,6 +10,7 @@ from app.config import get_settings
 from app.routers import bg_studio_router, health_router, image_tools_router, media_gen_router
 from app.services.admin_metrics import record_tool_error, record_tool_run
 from app.services.cleanup import periodic_cleanup_loop, purge_expired_files
+from bg_engines import models as bg_models
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("zenvyra.api")
@@ -19,6 +20,10 @@ logger = logging.getLogger("zenvyra.api")
 async def lifespan(app: FastAPI):
     settings = get_settings()
     purge_expired_files(settings.temp_dir, settings.file_retention_hours)
+    try:
+        await asyncio.to_thread(bg_models.warm_default)
+    except Exception as exc:
+        logger.warning("Background-removal model warmup skipped: %s", exc)
     cleanup_task = asyncio.create_task(
         periodic_cleanup_loop(settings.temp_dir, settings.file_retention_hours)
     )
@@ -52,6 +57,7 @@ app.add_middleware(
         "X-Denoise-Hint",
         "X-Estimated-Noise",
         "X-Faces-Detected",
+        "X-Timing",
     ],
 )
 

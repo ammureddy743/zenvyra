@@ -21,7 +21,7 @@ class BalancedEngine(Engine):
         rgb = np.asarray(img.convert("RGB"), dtype=np.float32) / 255.0
         mask = models.segment(img, "isnet-general-use", 1024)
         models.free()
-        alpha = refine_with_matting(rgb, mask, work_side=1200)
+        alpha = refine_with_matting(rgb, mask, work_side=640, tier=self.tier, log=log)
         alpha = safe_step("remove_specks", alpha, lambda a: remove_specks(a, 0.02), 0.10, log)
         alpha = safe_step("keep_main_subject", alpha, lambda a: keep_main_subject(a, rgb, 0.10, log), 0.35, log)
         alpha = safe_step("remove_foreign_fringe", alpha, lambda a: remove_foreign_fringe(rgb, a, mask, log), 0.05, log)

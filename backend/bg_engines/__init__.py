@@ -9,8 +9,11 @@ Tiers: quick | balanced | portrait | pro | ultra
 from __future__ import annotations
 
 import os
+import hashlib
+import json
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from io import BytesIO
 from typing import Any, Literal
@@ -36,6 +39,7 @@ from .common import (
 )
 from .engines import ENGINES, Engine, EngineOutput, EngineUnavailable
 from .stages import STAGE_BY_ID, STAGES, normalize_format
+from .runtime import timed, timed_request
 
 Tier = Literal["quick", "balanced", "portrait", "pro", "ultra"]
 ExportFormat = Literal["png", "png_flat", "jpg", "jpeg", "webp", "tiff", "mask"]
@@ -44,9 +48,9 @@ STRIP_ROWS = 1024
 TIER_WORK_SIDE: dict[str, int] = {
     "quick": 1600,
     "balanced": 1800,
-    "portrait": 2000,
-    "pro": 2400,
-    "ultra": 3000,
+    "portrait": 1024,
+    "pro": 1280,
+    "ultra": 2048,
 }
 _NEXT_TIER: dict[str, Tier] = {
     "quick": "balanced",
@@ -55,6 +59,52 @@ _NEXT_TIER: dict[str, Tier] = {
     "pro": "ultra",
 }
 _LOCK = threading.Semaphore(1)       # one request at a time on small servers
+_CACHE_TTL_S = 600.0
+_CACHE_MAX_BYTES = 256 * 1024 * 1024
+_CUTOUT_CACHE: OrderedDict[str, tuple[float, tuple[Any, ...], int]] = OrderedDict()
+_CACHE_BYTES = 0
+_CACHE_LOCK = threading.Lock()
+
+
+def _cache_key(raw_bytes: bytes, tier: str, hair_detail: int) -> str:
+    digest = hashlib.sha256(raw_bytes)
+    digest.update(f"|{tier}|{hair_detail}".encode())
+    return digest.hexdigest()
+
+
+def _cache_get(key: str):
+    global _CACHE_BYTES
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        for stale in [k for k, (expires, _, _) in _CUTOUT_CACHE.items() if expires <= now]:
+            _, _, size = _CUTOUT_CACHE.pop(stale)
+            _CACHE_BYTES -= size
+        entry = _CUTOUT_CACHE.get(key)
+        if entry is None:
+            return None
+        _CUTOUT_CACHE.move_to_end(key)
+        return entry[1]
+
+
+def _cache_put(key: str, state: tuple[Any, ...]) -> None:
+    global _CACHE_BYTES
+    size = 0
+    for item in state:
+        if isinstance(item, np.ndarray):
+            size += item.nbytes
+        elif isinstance(item, EngineOutput):
+            size += item.rgb.nbytes + item.alpha.nbytes
+    if size <= 0 or size > _CACHE_MAX_BYTES:
+        return
+    with _CACHE_LOCK:
+        previous = _CUTOUT_CACHE.pop(key, None)
+        if previous:
+            _CACHE_BYTES -= previous[2]
+        while _CUTOUT_CACHE and _CACHE_BYTES + size > _CACHE_MAX_BYTES:
+            _, (_, _, evicted_size) = _CUTOUT_CACHE.popitem(last=False)
+            _CACHE_BYTES -= evicted_size
+        _CUTOUT_CACHE[key] = (time.monotonic() + _CACHE_TTL_S, state, size)
+        _CACHE_BYTES += size
 
 
 def _score_rank(s: dict[str, Any]) -> tuple[int, float, float, float]:
@@ -92,6 +142,22 @@ class BgRemovalResult:
     processing_ms: int
     log: list[str]
     score: dict[str, Any] | None = None
+    timings: dict[str, float] | None = None
+    device: str = "CPU"
+    working_size: tuple[int, int] = (0, 0)
+
+    @property
+    def timing_header(self) -> str:
+        return json.dumps(
+            {
+                "tier": f"{self.tier_requested}->{self.tier_used}",
+                "device": self.device,
+                "image": [self.width, self.height],
+                "working": list(self.working_size),
+                "stages": self.timings or {},
+            },
+            separators=(",", ":"),
+        )
 
 
 def _parse_hex(c: str) -> tuple[int, int, int]:
@@ -200,6 +266,7 @@ def _composite_strips_u8(
     return out_u8
 
 
+@timed_request
 def process_background_removal(
     raw_bytes: bytes,
     tier: Tier = "pro",
@@ -219,6 +286,8 @@ def process_background_removal(
     ecommerce_bg: str | None = None,
     keep_icc: bool = True,
     composite_bg: bool | None = None,
+    progress_callback=None,
+    cancel_check=None,
 ) -> BgRemovalResult:
     started = time.perf_counter()
     tier = UI_TO_TIER.get(tier, tier)  # accept UI labels too
@@ -239,9 +308,9 @@ def process_background_removal(
     if not stage_features["ecommerce_preset"]:
         ecommerce = False
 
-    orig_pil = Image.open(BytesIO(raw_bytes))
+    orig_pil = timed("decode", Image.open, BytesIO(raw_bytes))
     icc_profile = orig_pil.info.get("icc_profile") if (keep_icc and stage_features["keep_icc"]) else None
-    img = ImageOps.exif_transpose(orig_pil).convert("RGB")
+    img = timed("decode", lambda: ImageOps.exif_transpose(orig_pil).convert("RGB"))
     warning = None
     used = tier
     if not _LOCK.acquire(timeout=20.0):
@@ -252,7 +321,7 @@ def process_background_removal(
         ram = available_ram_gb()
         max_out = _max_output_side(ram, stage_max_px=stage_max_px)
         if max(img.size) > max_out:
-            img.thumbnail((max_out, max_out), Image.Resampling.LANCZOS)
+            timed("resize", img.thumbnail, (max_out, max_out), Image.Resampling.LANCZOS)
         width, height = img.size
 
         work_cache: dict[int, Image.Image] = {}
@@ -263,7 +332,7 @@ def process_background_removal(
                 return img
             if target_side not in work_cache:
                 w_copy = img.copy()
-                w_copy.thumbnail((target_side, target_side), Image.Resampling.LANCZOS)
+                timed("resize", w_copy.thumbnail, (target_side, target_side), Image.Resampling.LANCZOS)
                 work_cache[target_side] = w_copy
             return work_cache[target_side]
 
@@ -279,80 +348,97 @@ def process_background_removal(
                 e_out.log,
             )
 
-        out: EngineOutput | None = None
-        raw_mask: np.ndarray | None = None
+        key = _cache_key(raw_bytes, tier, hair_detail)
+        cache_state = timed("mask_cache_lookup", _cache_get, key)
         work_img = img
-        work_side_used = max(width, height)
-        while out is None:
-            engine = ENGINES[used]
-            try:
-                engine.check_resources(ram)
-                work_img = get_work_img(used)
-                work_side_used = max(work_img.size)
-                out, raw_mask = _run_with_captured_mask(engine, work_img)
-            except (EngineUnavailable, MemoryError) as exc:
-                if engine.fallback is None:
-                    if used != "quick":
-                        used_prev, used = used, "quick"
-                        warning = f"{used_prev} unavailable ({exc}); used quick."
-                        continue
-                    raise
-                warning = f"{used} unavailable ({exc}); used {engine.fallback}."
-                used = engine.fallback
+        if cache_state is not None:
+            out_cached, raw_mask, refined_work, score, used, warning, work_side_used = cache_state
+            out = EngineOutput(out_cached.rgb, out_cached.alpha, out_cached.model_used, list(out_cached.log))
+            work_img = get_work_img(used)
+            out.log.append("mask_cache: hit")
+        else:
+            out = None
+            raw_mask = None
+            work_side_used = max(width, height)
+            while out is None:
+                engine = ENGINES[used]
+                try:
+                    engine.check_resources(ram)
+                    work_img = get_work_img(used)
+                    work_side_used = max(work_img.size)
+                    out, raw_mask = timed(f"engine:{used}", _run_with_captured_mask, engine, work_img)
+                except (EngineUnavailable, MemoryError) as exc:
+                    if engine.fallback is None:
+                        if used != "quick":
+                            used_prev, used = used, "quick"
+                            warning = f"{used_prev} unavailable ({exc}); used quick."
+                            continue
+                        raise
+                    warning = f"{used} unavailable ({exc}); used {engine.fallback}."
+                    used = engine.fallback
 
-        refined_work = postprocess_work(out, raw_mask, used)
-        out_rgb_work = resize_f32(out.rgb, work_img.size[::-1]) if out.rgb.shape[:2] != (work_img.height, work_img.width) else out.rgb
-        first_mask = raw_mask if raw_mask is not None else out.alpha
-        score = score_result(out_rgb_work, refined_work, first_mask, analyze(out_rgb_work, first_mask))
-        out.log.append(f"score: {score}")
+            refined_work = postprocess_work(out, raw_mask, used)
+            out_rgb_work = resize_f32(out.rgb, work_img.size[::-1]) if out.rgb.shape[:2] != (work_img.height, work_img.width) else out.rgb
+            first_mask = raw_mask if raw_mask is not None else out.alpha
+            score = score_result(out_rgb_work, refined_work, first_mask, analyze(out_rgb_work, first_mask))
+            out.log.append(f"score: {score}")
 
-        if not score["ok"] and used in _NEXT_TIER:
-            next_tier = _NEXT_TIER[used]
-            next_engine = ENGINES[next_tier]
-            try:
-                next_engine.check_resources(ram)
-                retry_img = get_work_img(next_tier)
-                retry_out, retry_mask = _run_with_captured_mask(next_engine, retry_img)
-                retry_refined = postprocess_work(retry_out, retry_mask, next_tier)
-                retry_rgb = (
-                    resize_f32(retry_out.rgb, retry_img.size[::-1])
-                    if retry_out.rgb.shape[:2] != (retry_img.height, retry_img.width)
-                    else retry_out.rgb
+            if not score["ok"] and used in _NEXT_TIER:
+                next_tier = _NEXT_TIER[used]
+                next_engine = ENGINES[next_tier]
+                try:
+                    next_engine.check_resources(ram)
+                    retry_img = get_work_img(next_tier)
+                    retry_out, retry_mask = timed(
+                        f"engine:{next_tier}", _run_with_captured_mask, next_engine, retry_img
+                    )
+                    retry_refined = postprocess_work(retry_out, retry_mask, next_tier)
+                    retry_rgb = (
+                        resize_f32(retry_out.rgb, retry_img.size[::-1])
+                        if retry_out.rgb.shape[:2] != (retry_img.height, retry_img.width)
+                        else retry_out.rgb
+                    )
+                    retry_first = retry_mask if retry_mask is not None else retry_out.alpha
+                    retry_score = score_result(
+                        retry_rgb, retry_refined, retry_first, analyze(retry_rgb, retry_first)
+                    )
+                    retry_out.log.append(f"score: {retry_score}")
+                    if _score_rank(retry_score) >= _score_rank(score):
+                        prev_used = used
+                        used = next_tier
+                        out = retry_out
+                        raw_mask = retry_mask
+                        refined_work = retry_refined
+                        work_side_used = max(retry_img.size)
+                        out.log.append(f"retry: {prev_used}->{next_tier} kept {next_tier} ({score} -> {retry_score})")
+                        score = retry_score
+                    else:
+                        out.log.append(f"retry: {used}->{next_tier} kept {used} ({score} >= {retry_score})")
+                except (EngineUnavailable, MemoryError) as exc:
+                    out.log.append(f"retry: {used}->{next_tier} skipped ({exc})")
+
+            if not score["ok"]:
+                q_msg = (
+                    f"Quality check flagged potential edge/fragment issues on {used} "
+                    f"(fragments={score['fragment_count']}, fringe={score['fringe_score']:.2f}, halo={score['halo_score']:.2f})."
                 )
-                retry_first = retry_mask if retry_mask is not None else retry_out.alpha
-                retry_score = score_result(
-                    retry_rgb, retry_refined, retry_first, analyze(retry_rgb, retry_first)
-                )
-                retry_out.log.append(f"score: {retry_score}")
-                if _score_rank(retry_score) >= _score_rank(score):
-                    prev_used = used
-                    used = next_tier
-                    out = retry_out
-                    raw_mask = retry_mask
-                    refined_work = retry_refined
-                    work_side_used = max(retry_img.size)
-                    out.log.append(f"retry: {prev_used}->{next_tier} kept {next_tier} ({score} -> {retry_score})")
-                    score = retry_score
-                else:
-                    out.log.append(f"retry: {used}->{next_tier} kept {used} ({score} >= {retry_score})")
-            except (EngineUnavailable, MemoryError) as exc:
-                out.log.append(f"retry: {used}->{next_tier} skipped ({exc})")
-
-        if not score["ok"]:
-            q_msg = (
-                f"Quality check flagged potential edge/fragment issues on {used} "
-                f"(fragments={score['fragment_count']}, fringe={score['fringe_score']:.2f}, halo={score['halo_score']:.2f})."
-            )
-            warning = f"{warning} {q_msg}".strip() if warning else q_msg
+                warning = f"{warning} {q_msg}".strip() if warning else q_msg
+            _cache_put(key, (out, raw_mask, refined_work, score, used, warning, work_side_used))
 
         work_cache.clear()
 
         img_u8 = np.asarray(img, dtype=np.uint8)
-        alpha_full = resize_f32(refined_work, (width, height))
+        alpha_full = timed("full_resolution_upsample", resize_f32, refined_work, (width, height))
         scale_ratio = max(width, height) / float(max(1, work_side_used))
         gf_radius = max(3, min(8, round(4.0 * scale_ratio)))
-        alpha_refined = refine_alpha_guided_strips(
-            img_u8, alpha_full, radius=gf_radius, eps=1.5e-4, strip_rows=STRIP_ROWS
+        alpha_refined = timed(
+            "guided_filter",
+            refine_alpha_guided_strips,
+            img_u8,
+            alpha_full,
+            radius=gf_radius,
+            eps=1.5e-4,
+            strip_rows=STRIP_ROWS,
         )
         alpha = finalize_edges(alpha_refined, feather, smooth, shift_edge)
         clean_rgb = out.rgb
@@ -393,7 +479,9 @@ def process_background_removal(
                 do_composite = True
             else:
                 do_composite = False
-            out_u8 = _composite_strips_u8(
+            out_u8 = timed(
+                "compositing",
+                _composite_strips_u8,
                 img_u8,
                 alpha,
                 clean_rgb,
@@ -407,6 +495,7 @@ def process_background_removal(
 
     buf = BytesIO()
     icc_kwargs = {"icc_profile": icc_profile} if icc_profile else {}
+    encode_started = time.perf_counter()
     if norm_fmt == "mask":
         Image.fromarray(out_u8, "L").save(buf, "PNG", compress_level=1)
         ctype = "image/png"
@@ -428,5 +517,9 @@ def process_background_removal(
 
     ms = int((time.perf_counter() - started) * 1000)
     log = out.log
-    print(f"[bg] tier={tier}->{used} model={out.model_used} out={width}x{height} {ms}ms | " + " | ".join(log))
-    return BgRemovalResult(buf.getvalue(), ctype, width, height, out.model_used, tier, used, warning, ms, log, score=score)
+    from .runtime import add_timing
+    add_timing("encode", time.perf_counter() - encode_started)
+    return BgRemovalResult(
+        buf.getvalue(), ctype, width, height, out.model_used, tier, used,
+        warning, ms, log, score=score, working_size=work_img.size,
+    )

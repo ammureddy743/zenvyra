@@ -2,44 +2,89 @@
 from __future__ import annotations
 
 import gc
+import os
+from pathlib import Path
+from typing import Any, cast
 
 import numpy as np
 from PIL import Image
+from PIL.Image import Image as PILImage
 
-_SESSIONS: dict[str, object] = {}
+_SESSIONS: dict[str, Any] = {}
+_DEFAULT_MODEL_BY_TIER = {
+    "quick": "u2netp",
+    "balanced": "isnet-general-use",
+    "portrait": "u2net_human_seg",
+    "pro": "isnet-general-use",
+    "ultra": "birefnet-general",
+}
+_default_tier = os.getenv("DEFAULT_BG_MODEL", "pro").strip().lower()
+_PRIMARY_MODEL = _DEFAULT_MODEL_BY_TIER.get(_default_tier, "isnet-general-use")
 
 
-def _session(name: str):
+def _free_ram_gb() -> float:
+    try:
+        from .common import available_ram_gb
+
+        return available_ram_gb()
+    except Exception:
+        return 0.0
+
+
+def _session(name: str) -> Any:
     if name not in _SESSIONS:
-        free()
+        keep_primary = _free_ram_gb() >= 2.0
+        if not keep_primary or name != _PRIMARY_MODEL:
+            free(keep_primary=keep_primary)
         import onnxruntime as ort
         from rembg import new_session
 
         opts = ort.SessionOptions()
-        opts.intra_op_num_threads = 0
+        opts.intra_op_num_threads = min(8, max(1, os.cpu_count() or 1))
         opts.inter_op_num_threads = 1
         opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-        opts.enable_cpu_mem_arena = False
-        opts.enable_mem_pattern = False
-        _SESSIONS[name] = new_session(name, sess_options=opts)
+        low_ram = _free_ram_gb() < 2.0
+        opts.enable_cpu_mem_arena = not low_ram
+        opts.enable_mem_pattern = True
+        _SESSIONS[name] = new_session(name, sess_opts=opts)
     return _SESSIONS[name]
 
 
-def free() -> None:
-    _SESSIONS.clear()
+def free(keep_primary: bool = True) -> None:
+    """Drop transient sessions while retaining the configured primary with RAM headroom."""
+    keep = _PRIMARY_MODEL if keep_primary and _free_ram_gb() >= 2.0 else None
+    for name in list(_SESSIONS):
+        if name != keep:
+            _SESSIONS.pop(name, None)
     gc.collect()
 
 
-def segment(img: Image.Image, model: str, max_side: int) -> np.ndarray:
+def warm_default() -> None:
+    """Initialize the configured primary model at API startup when RAM permits."""
+    if _free_ram_gb() < 2.0:
+        return
+    # Avoid blocking local development or tests on a network download. Production
+    # Docker images pre-cache this model, so startup warms the actual session.
+    cache_dir = Path(os.getenv("U2NET_HOME", str(Path.home() / ".u2net")))
+    if not cache_dir.exists() or not any(cache_dir.glob("*.onnx")):
+        return
+    _session(_PRIMARY_MODEL)
+
+
+def segment(img: PILImage, model: str, max_side: int) -> np.ndarray:
     """Return a float32 soft mask in [0,1] at the SIZE OF `img` (model runs at <= max_side)."""
     from rembg import remove
+    from .runtime import timed
 
-    work = img.convert("RGB")
-    if max(work.size) > max_side:
-        work = work.copy()
-        work.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
-    m = remove(work, session=_session(model), only_mask=True, post_process_mask=False)
-    m = m.convert("L")
-    if m.size != img.size:
-        m = m.resize(img.size, Image.Resampling.BICUBIC)
-    return np.asarray(m, dtype=np.float32) / 255.0
+    def run_model() -> np.ndarray:
+        work: PILImage = img.convert("RGB")
+        if max(work.size) > max_side:
+            work = work.copy()
+            work.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+        m = cast(PILImage, remove(work, session=_session(model), only_mask=True, post_process_mask=False))
+        m = m.convert("L")
+        if m.size != img.size:
+            m = m.resize(img.size, Image.Resampling.BICUBIC)
+        return np.asarray(m, dtype=np.float32) / 255.0
+
+    return timed(f"model:{model}", run_model)

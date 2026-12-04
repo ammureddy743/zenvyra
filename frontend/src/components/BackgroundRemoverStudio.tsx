@@ -442,6 +442,15 @@ export function BackgroundRemoverStudio() {
   const [hasEditedAlpha, setHasEditedAlpha] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [processingMs, setProcessingMs] = useState<number | null>(null);
+  const [jobProgress, setJobProgress] = useState<{
+    stage: string;
+    progress: number;
+    elapsed: number;
+    eta: number;
+    queuePosition: number;
+  } | null>(null);
+  const [estimatedSec, setEstimatedSec] = useState<number | null>(null);
+  const [activeJobId, setActiveJobId] = useState<string | null>(null);
   const [qualityWarning, setQualityWarning] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -499,6 +508,22 @@ export function BackgroundRemoverStudio() {
   }, []);
 
   useEffect(() => {
+    if (!dimensions) {
+      setEstimatedSec(null);
+      return;
+    }
+    const query = new URLSearchParams({
+      width: String(dimensions.w),
+      height: String(dimensions.h),
+      tier,
+    });
+    fetch(`${API_BASE}/api/bg/estimate?${query}`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => setEstimatedSec(Number.isFinite(data?.estimated_seconds) ? data.estimated_seconds : null))
+      .catch(() => setEstimatedSec(null));
+  }, [dimensions, tier]);
+
+  useEffect(() => {
     batchItemsRef.current = batchItems;
   }, [batchItems]);
 
@@ -535,13 +560,13 @@ export function BackgroundRemoverStudio() {
 
       setIsProcessing(true);
       setErrorMsg(null);
+      setJobProgress({ stage: "Uploading image", progress: 1, elapsed: 0, eta: estimatedSec ?? 0, queuePosition: 0 });
 
       try {
         const uploadFile = await prepareUploadImage(targetFile);
         const formData = new FormData();
         formData.append("file", uploadFile);
         formData.append("tier", tier);
-        formData.append("export_format", "png");
         formData.append("bg_color", bgColor);
         if (stageFeatures.edge_sliders) {
           formData.append("feather", String(feather));
@@ -555,7 +580,7 @@ export function BackgroundRemoverStudio() {
           formData.append("keep_icc", String(keepIcc));
         }
 
-        const response = await fetchWithBackendWakeup("/api/v1/remove-background", {
+        const response = await fetchWithBackendWakeup("/api/bg/process", {
           method: "POST",
           body: formData,
         });
@@ -571,32 +596,58 @@ export function BackgroundRemoverStudio() {
           throw new Error(detail);
         }
 
-        const serverWarning = response.headers.get("X-Quality-Warning");
-        const resolvedTier = response.headers.get("X-Tier-Used");
-        setTierUsed(resolvedTier);
-        if (resolvedTier && resolvedTier !== tier) {
-          setQualityWarning(
-            serverWarning ||
-              `Requested ${tier} mode was unavailable; used ${resolvedTier} instead.`
-          );
-        } else if (serverWarning) {
-          setQualityWarning(serverWarning);
-        } else if (dimensions && Math.min(dimensions.w, dimensions.h) < 400) {
-          setQualityWarning(
-            `Low resolution input (${dimensions.w}×${dimensions.h}px). For sharpest cutouts, use an image at least 600px on its shortest side.`
-          );
-        } else {
-          setQualityWarning(null);
+        const { job_id: jobId } = await response.json();
+        if (!jobId) throw new Error("The background-removal job was not created.");
+        setActiveJobId(jobId);
+        let previewUrl: string | null = null;
+        let previewLoaded = false;
+
+        while (true) {
+          const statusResponse = await fetch(`${API_BASE}/api/bg/jobs/${jobId}`, { cache: "no-store" });
+          if (!statusResponse.ok) throw new Error("Could not read background-removal progress.");
+          const status = await statusResponse.json();
+          setJobProgress({
+            stage: status.stage || "Processing",
+            progress: Number(status.progress) || 0,
+            elapsed: Number(status.elapsed) || 0,
+            eta: Number(status.eta) || 0,
+            queuePosition: Number(status.queue_position) || 0,
+          });
+
+          if (status.preview_ready && !previewLoaded) {
+            const previewResponse = await fetch(`${API_BASE}/api/bg/jobs/${jobId}/result?variant=preview`);
+            if (previewResponse.ok) {
+              const previewBlob = await previewResponse.blob();
+              previewUrl = URL.createObjectURL(previewBlob);
+              setResultUrl(previewUrl);
+              setTierUsed("balanced");
+              setQualityWarning(`Showing a Standard preview while ${tier === "pro" ? "Studio" : "Max"} quality is refined.`);
+              previewLoaded = true;
+            }
+          }
+
+          if (status.status === "error") throw new Error(status.error || "Background removal failed.");
+          if (status.status === "cancelled") throw new Error("Background removal cancelled.");
+          if (status.status === "complete") {
+            const resultResponse = await fetch(`${API_BASE}/api/bg/jobs/${jobId}/result?variant=final`);
+            if (!resultResponse.ok) throw new Error("The finished cutout could not be downloaded.");
+            const serverWarning = resultResponse.headers.get("X-Quality-Warning");
+            setTierUsed(resultResponse.headers.get("X-Tier-Used"));
+            if (serverWarning) setQualityWarning(serverWarning);
+            else if (dimensions && Math.min(dimensions.w, dimensions.h) < 400) {
+              setQualityWarning(`Low resolution input (${dimensions.w}?${dimensions.h}px). For sharpest cutouts, use an image at least 600px on its shortest side.`);
+            } else setQualityWarning(null);
+            const msHeader = resultResponse.headers.get("X-Processing-Ms");
+            if (msHeader) setProcessingMs(Number(msHeader));
+            const url = URL.createObjectURL(await resultResponse.blob());
+            if (previewUrl) URL.revokeObjectURL(previewUrl);
+            setResultUrl(url);
+            setHasEditedAlpha(false);
+            consumeCredit();
+            break;
+          }
+          await new Promise((resolve) => window.setTimeout(resolve, 700));
         }
-
-        const msHeader = response.headers.get("X-Processing-Ms");
-        if (msHeader) setProcessingMs(Number(msHeader));
-
-        const blob = await response.blob();
-        const url = URL.createObjectURL(blob);
-        setResultUrl(url);
-        setHasEditedAlpha(false);
-        consumeCredit();
       } catch (err) {
         const msg =
           err instanceof Error ? err.message : "Could not reach the AI server.";
@@ -608,7 +659,9 @@ export function BackgroundRemoverStudio() {
           setErrorMsg(msg);
         }
       } finally {
+        setActiveJobId(null);
         setIsProcessing(false);
+        setJobProgress(null);
       }
     },
     [
@@ -624,9 +677,15 @@ export function BackgroundRemoverStudio() {
       stageFeatures.hair_detail,
       stageFeatures.keep_icc,
       dimensions,
+      estimatedSec,
       consumeCredit,
     ]
   );
+
+  const cancelRemoval = useCallback(async () => {
+    if (!activeJobId) return;
+    await fetch(`${API_BASE}/api/bg/jobs/${activeJobId}/cancel`, { method: "POST" }).catch(() => {});
+  }, [activeJobId]);
 
   const handleSelectedFile = useCallback(
     (selected: File) => {
@@ -1776,6 +1835,25 @@ export function BackgroundRemoverStudio() {
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
           {/* Left: Canvas / Slider Area */}
           <div className="lg:col-span-8 space-y-4">
+            {jobProgress && (
+              <div className="rounded-xl border border-violet-200 dark:border-violet-900/60 bg-white dark:bg-zinc-900 p-3.5">
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="font-semibold text-zinc-800 dark:text-zinc-100">{jobProgress.stage}</span>
+                  <span className="text-zinc-500 dark:text-zinc-400">
+                    {jobProgress.queuePosition > 0
+                      ? `Queue position ${jobProgress.queuePosition}`
+                      : `${jobProgress.elapsed}s elapsed · about ${jobProgress.eta}s left`}
+                  </span>
+                </div>
+                <div className="h-2 overflow-hidden rounded-full bg-zinc-100 dark:bg-zinc-800">
+                  <div className="h-full rounded-full bg-gradient-to-r from-violet-600 to-cyan-500 transition-[width] duration-500" style={{ width: `${Math.max(3, jobProgress.progress)}%` }} />
+                </div>
+                <div className="mt-2 flex items-center justify-between text-[11px] text-zinc-500 dark:text-zinc-400">
+                  <span>{jobProgress.progress}%</span>
+                  <button type="button" disabled={!activeJobId} onClick={() => void cancelRemoval()} className="font-semibold text-rose-600 hover:text-rose-500 disabled:opacity-40">Cancel</button>
+                </div>
+              </div>
+            )}
             {resultUrl ? (
               <>
                 <div className="flex flex-wrap items-center justify-between gap-2 sm:gap-3">
@@ -1877,11 +1955,9 @@ export function BackgroundRemoverStudio() {
                 {isProcessing && (
                   <div className="absolute inset-0 flex flex-col items-center justify-center bg-black/60 backdrop-blur-sm text-white p-6 text-center">
                     <Loader2 className="h-10 w-10 animate-spin text-violet-400 mb-3" />
-                    <p className="text-sm font-semibold">
-                      Removing background at full resolution... ({elapsedSec}s)
-                    </p>
+                    <p className="text-sm font-semibold">{jobProgress?.stage ?? "Starting background removal"}</p>
                     <p className="text-xs text-zinc-300 mt-1">
-                      Stage: {stages.find((s) => s.id === tier)?.name ?? tier}
+                      {jobProgress ? `${jobProgress.elapsed}s elapsed · about ${jobProgress.eta}s left` : `Stage: ${stages.find((s) => s.id === tier)?.name ?? tier}`}
                     </p>
                   </div>
                 )}
@@ -2071,6 +2147,11 @@ export function BackgroundRemoverStudio() {
               </div>
 
               {/* Re-process Action */}
+              {estimatedSec !== null && (
+                <p className={`text-xs ${estimatedSec > 60 ? "text-amber-700 dark:text-amber-300" : "text-zinc-500 dark:text-zinc-400"}`}>
+                  Estimated processing time: about {estimatedSec}s.{estimatedSec > 60 ? " Standard or a smaller image should finish sooner; you can still continue with this stage." : ""}
+                </p>
+              )}
               <button
                 type="button"
                 onClick={runRemoval}
