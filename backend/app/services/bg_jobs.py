@@ -122,6 +122,7 @@ def _run_job(job: BgJob) -> None:
                 tier="balanced",
                 progress_callback=job.checkpoint,
                 cancel_check=job.cancel_event.is_set,
+                lock_timeout=180.0,
                 **job.params,
             )
             with job.lock:
@@ -135,6 +136,7 @@ def _run_job(job: BgJob) -> None:
             tier=job.tier,
             progress_callback=job.checkpoint,
             cancel_check=job.cancel_event.is_set,
+            lock_timeout=180.0,
             **job.params,
         )
         with job.lock:

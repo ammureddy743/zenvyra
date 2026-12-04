@@ -39,7 +39,7 @@ from .common import (
 )
 from .engines import ENGINES, Engine, EngineOutput, EngineUnavailable
 from .stages import STAGE_BY_ID, STAGES, normalize_format
-from .runtime import timed, timed_request
+from .runtime import check_cancelled, checkpoint, has_cancel_check, timed, timed_request
 
 Tier = Literal["quick", "balanced", "portrait", "pro", "ultra"]
 ExportFormat = Literal["png", "png_flat", "jpg", "jpeg", "webp", "tiff", "mask"]
@@ -127,6 +127,38 @@ UI_TO_TIER: dict[str, Tier] = {
 
 class EngineBusyError(RuntimeError):
     """Raised when another background removal job is holding the worker lock."""
+
+
+def _acquire_worker_lock(timeout: float) -> None:
+    """Acquire `_LOCK`, waiting cleanly and honouring cancellation checks for async jobs."""
+    if not has_cancel_check():
+        if not _LOCK.acquire(timeout=timeout):
+            raise EngineBusyError(
+                "Background removal service is busy with another image. Please retry in a few seconds."
+            )
+        return
+
+    check_cancelled()
+    if _LOCK.acquire(timeout=0.0):
+        return
+
+    checkpoint("Waiting for active cutout to finish")
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        check_cancelled()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise EngineBusyError(
+                "Background removal service is busy with another image. Please retry in a few seconds."
+            )
+        step = min(0.5, remaining)
+        started_wait = time.monotonic()
+        if _LOCK.acquire(timeout=step):
+            return
+        elapsed = time.monotonic() - started_wait
+        if elapsed < step * 0.5:
+            # Handle mocked locks returning False immediately without sleeping.
+            time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
 
 
 @dataclass
@@ -291,6 +323,7 @@ def process_background_removal(
     composite_bg: bool | None = None,
     progress_callback=None,
     cancel_check=None,
+    lock_timeout: float = 20.0,
 ) -> BgRemovalResult:
     started = time.perf_counter()
     tier = UI_TO_TIER.get(tier, tier)  # accept UI labels too
@@ -316,10 +349,7 @@ def process_background_removal(
     img = timed("decode", lambda: ImageOps.exif_transpose(orig_pil).convert("RGB"))
     warning = None
     used = tier
-    if not _LOCK.acquire(timeout=20.0):
-        raise EngineBusyError(
-            "Background removal service is busy with another image. Please retry in a few seconds."
-        )
+    _acquire_worker_lock(lock_timeout)
     try:
         ram = available_ram_gb()
         max_out = _max_output_side(ram, stage_max_px=stage_max_px)

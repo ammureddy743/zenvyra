@@ -59,10 +59,33 @@ export async function fetchWithBackendWakeup(
     );
   }
 
+  const isRetryableBusy503 = async (res: Response): Promise<boolean> => {
+    if (
+      res.status !== 503 ||
+      !res.headers.get("content-type")?.includes("application/json")
+    ) {
+      return false;
+    }
+    try {
+      const body = (await res.clone().json()) as { detail?: unknown; error?: unknown };
+      const text = `${body?.detail ?? ""} ${body?.error ?? ""}`.toLowerCase();
+      return text.includes("busy") || text.includes("queue");
+    } catch {
+      return false;
+    }
+  };
+
   const url = `${API_BASE}${path}`;
   let response = await fetch(url, init).catch(() => null);
 
-  // If our API returned JSON 503 (e.g. worker busy), pass it through directly.
+  // Retry brief worker-busy/queue-full 503s before surfacing them to the UI.
+  for (let retry = 0; retry < 2 && response && (await isRetryableBusy503(response)); retry++) {
+    if (init?.signal?.aborted) break;
+    await new Promise((resolve) => setTimeout(resolve, 2500));
+    response = await fetch(url, init).catch(() => null);
+  }
+
+  // If our API returned JSON 503 (e.g. worker busy or low memory), pass it through directly.
   if (
     response?.status === 503 &&
     response.headers.get("content-type")?.includes("application/json")

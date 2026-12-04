@@ -9,7 +9,7 @@ from PIL import Image, ImageOps
 from scipy import ndimage as ndi  # pyrefly: ignore[untyped-import]
 
 from app.routers.deps import read_and_validate_bg_image
-from bg_engines import _LOCK
+from bg_engines import EngineBusyError, _LOCK
 from bg_engines.click_edit import click_remove
 from bg_engines.common import free_memory
 from bg_engines.engines import ENGINES
@@ -162,7 +162,7 @@ def _suggest_stage_sync(raw_bytes: bytes) -> dict[str, str]:
         thumb = ImageOps.exif_transpose(Image.open(BytesIO(raw_bytes))).convert("RGB")
         thumb.thumbnail((512, 512), Image.Resampling.LANCZOS)
 
-        if not _LOCK.acquire(timeout=5.0):
+        if not _LOCK.acquire(timeout=0.5):
             return {"suggested_tier": "pro", "reason": "default studio quality"}
         try:
             out = ENGINES["quick"].run(thumb)
@@ -265,11 +265,15 @@ def _click_remove_sync(
     alpha_f32 = np.asarray(alpha_l, dtype=np.float32) / 255.0
 
     log: list[str] = []
-    with _LOCK:
-        try:
-            new_alpha = click_remove(orig_u8, alpha_f32, point=point, rect=rect, log=log)
-        finally:
-            free_memory()
+    if not _LOCK.acquire(timeout=20.0):
+        raise EngineBusyError(
+            "Background removal service is busy with another image. Please retry in a few seconds."
+        )
+    try:
+        new_alpha = click_remove(orig_u8, alpha_f32, point=point, rect=rect, log=log)
+    finally:
+        free_memory()
+        _LOCK.release()
 
     rejected_msg = next((m for m in log if m.startswith("rejected:")), None)
     out_l = Image.fromarray(np.clip(np.rint(new_alpha * 255.0), 0, 255).astype(np.uint8), mode="L")
@@ -297,6 +301,8 @@ async def click_remove_endpoint(
         png_bytes, rejected, reason = await run_in_threadpool(
             _click_remove_sync, orig_bytes, alpha_bytes, point, rect
         )
+    except EngineBusyError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except Exception as exc:
         logger.exception("Click remove failed: %s", exc)
         raise HTTPException(status_code=400, detail="Could not process click-remove request.") from exc

@@ -16,6 +16,7 @@ class BgProcessingCancelled(RuntimeError):
 
 _timings: ContextVar[dict[str, float] | None] = ContextVar("bg_timings", default=None)
 _checkpoint: ContextVar[Callable[[str], None] | None] = ContextVar("bg_checkpoint", default=None)
+_cancel_check: ContextVar[Callable[[], bool] | None] = ContextVar("bg_cancel_check", default=None)
 _speed_lock = threading.Lock()
 _speed_samples: dict[tuple[str, str], list[float]] = {}
 _DEFAULT_SECONDS_PER_MP = {"quick": 5.0, "balanced": 8.0, "portrait": 10.0, "pro": 16.0, "ultra": 28.0}
@@ -23,15 +24,29 @@ _DEFAULT_SECONDS_PER_MP = {"quick": 5.0, "balanced": 8.0, "portrait": 10.0, "pro
 
 @contextmanager
 def request_runtime(
-    timings: dict[str, float], checkpoint: Callable[[str], None] | None = None
+    timings: dict[str, float],
+    checkpoint: Callable[[str], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> Iterator[None]:
     timing_token = _timings.set(timings)
     checkpoint_token = _checkpoint.set(checkpoint)
+    cancel_token = _cancel_check.set(cancel_check)
     try:
         yield
     finally:
+        _cancel_check.reset(cancel_token)
         _checkpoint.reset(checkpoint_token)
         _timings.reset(timing_token)
+
+
+def check_cancelled() -> None:
+    fn = _cancel_check.get()
+    if fn is not None and fn():
+        raise BgProcessingCancelled("Background removal was cancelled.")
+
+
+def has_cancel_check() -> bool:
+    return _cancel_check.get() is not None
 
 
 def checkpoint(stage: str) -> None:
@@ -80,7 +95,7 @@ def timed_request(fn):
             if callback is not None:
                 callback(stage)
 
-        with request_runtime(timings, progress):
+        with request_runtime(timings, progress, cancel_check):
             result = fn(*args, **kwargs)
         timings["total"] = time.perf_counter() - started
         result.timings = timings
