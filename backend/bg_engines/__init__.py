@@ -451,11 +451,10 @@ def process_background_removal(
                     out.log.append(f"retry: {used}->{next_tier} skipped ({exc})")
 
             if not score["ok"]:
-                q_msg = (
-                    f"Quality check flagged potential edge/fragment issues on {used} "
-                    f"(fragments={score['fragment_count']}, fringe={score['fringe_score']:.2f}, halo={score['halo_score']:.2f})."
+                out.log.append(
+                    f"score_note: used={used} fragments={score['fragment_count']} "
+                    f"fringe={score['fringe_score']:.2f} halo={score['halo_score']:.2f}"
                 )
-                warning = f"{warning} {q_msg}".strip() if warning else q_msg
             _cache_put(key, (out, raw_mask, refined_work, score, used, warning, work_side_used))
 
         work_cache.clear()

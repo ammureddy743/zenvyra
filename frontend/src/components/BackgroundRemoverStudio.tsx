@@ -32,8 +32,8 @@ const isImageFile = (file: File) =>
 
 async function prepareUploadImage(file: File, maxSide = 6000): Promise<File> {
   if (typeof window === "undefined") return file;
-  // Send original file untouched unless it exceeds backend upload limits (45 MB)
-  if (file.size <= 45 * 1024 * 1024) {
+  // Cloud Run enforces a 32 MB request body limit; keep uploads <= 24 MB.
+  if (file.size <= 24 * 1024 * 1024) {
     return file;
   }
   const objectUrl = URL.createObjectURL(file);
@@ -487,6 +487,10 @@ export function BackgroundRemoverStudio() {
   }, [stageFeatures, studioView, exportFormat]);
 
   useEffect(() => {
+    setErrorMsg(null);
+  }, [tier]);
+
+  useEffect(() => {
     fetch(`${API_BASE}/health`).catch(() => {});
     fetch(`${API_BASE}/api/bg/stages`)
       .then((res) => (res.ok ? res.json() : null))
@@ -600,10 +604,39 @@ export function BackgroundRemoverStudio() {
         setActiveJobId(jobId);
         let previewUrl: string | null = null;
         let previewLoaded = false;
+        let consecutivePollFailures = 0;
 
         while (true) {
-          const statusResponse = await fetch(`${API_BASE}/api/bg/jobs/${jobId}`, { cache: "no-store" });
-          if (!statusResponse.ok) throw new Error("Could not read background-removal progress.");
+          let statusResponse: Response | null = null;
+          try {
+            statusResponse = await fetch(`${API_BASE}/api/bg/jobs/${jobId}`, { cache: "no-store" });
+          } catch {
+            statusResponse = null;
+          }
+
+          if (
+            !statusResponse ||
+            statusResponse.status === 408 ||
+            statusResponse.status === 502 ||
+            statusResponse.status === 503 ||
+            statusResponse.status === 504
+          ) {
+            consecutivePollFailures += 1;
+            if (consecutivePollFailures <= 5) {
+              await new Promise((resolve) => window.setTimeout(resolve, 1500));
+              continue;
+            }
+            throw new Error("Lost connection while waiting for background removal. Please try again.");
+          }
+
+          if (statusResponse.status === 404) {
+            throw new Error("This cutout job expired on the server. Click Remove Background to run it again.");
+          }
+          if (!statusResponse.ok) {
+            throw new Error("Could not read background-removal progress. Please retry.");
+          }
+
+          consecutivePollFailures = 0;
           const status = await statusResponse.json();
           setJobProgress({
             stage: status.stage || "Processing",
@@ -614,8 +647,8 @@ export function BackgroundRemoverStudio() {
           });
 
           if (status.preview_ready && !previewLoaded) {
-            const previewResponse = await fetch(`${API_BASE}/api/bg/jobs/${jobId}/result?variant=preview`);
-            if (previewResponse.ok) {
+            const previewResponse = await fetch(`${API_BASE}/api/bg/jobs/${jobId}/result?variant=preview`).catch(() => null);
+            if (previewResponse?.ok) {
               const previewBlob = await previewResponse.blob();
               previewUrl = URL.createObjectURL(previewBlob);
               setResultUrl(previewUrl);
@@ -628,18 +661,26 @@ export function BackgroundRemoverStudio() {
           if (status.status === "error") throw new Error(status.error || "Background removal failed.");
           if (status.status === "cancelled") throw new Error("Background removal cancelled.");
           if (status.status === "complete") {
-            const resultResponse = await fetch(`${API_BASE}/api/bg/jobs/${jobId}/result?variant=final`);
-            if (!resultResponse.ok) throw new Error("The finished cutout could not be downloaded.");
+            let resultResponse: Response | null = null;
+            for (let attempt = 0; attempt < 3; attempt++) {
+              resultResponse = await fetch(`${API_BASE}/api/bg/jobs/${jobId}/result?variant=final`).catch(() => null);
+              if (resultResponse?.ok) break;
+              if (attempt < 2) await new Promise((resolve) => window.setTimeout(resolve, 1200));
+            }
+            if (!resultResponse || !resultResponse.ok) {
+              throw new Error("The finished cutout could not be downloaded. Please retry.");
+            }
             const serverWarning = resultResponse.headers.get("X-Quality-Warning");
             setTierUsed(resultResponse.headers.get("X-Tier-Used"));
             if (serverWarning) setQualityWarning(serverWarning);
-            else if (dimensions && Math.min(dimensions.w, dimensions.h) < 400) {
-              setQualityWarning(`Low resolution input (${dimensions.w}?${dimensions.h}px). For sharpest cutouts, use an image at least 600px on its shortest side.`);
+            else if (dimensions && Math.min(dimensions.w, dimensions.h) < 300) {
+              setQualityWarning(`Low resolution input (${dimensions.w}×${dimensions.h}px). For sharpest cutouts, use an image at least 600px on its shortest side.`);
             } else setQualityWarning(null);
             const msHeader = resultResponse.headers.get("X-Processing-Ms");
             if (msHeader) setProcessingMs(Number(msHeader));
             const url = URL.createObjectURL(await resultResponse.blob());
             if (previewUrl) URL.revokeObjectURL(previewUrl);
+            setErrorMsg(null);
             setResultUrl(url);
             setHasEditedAlpha(false);
             consumeCredit();
@@ -652,7 +693,7 @@ export function BackgroundRemoverStudio() {
           err instanceof Error ? err.message : "Could not reach the AI server.";
         if (msg.toLowerCase().includes("failed to fetch")) {
           setErrorMsg(
-            `Cannot connect to the AI backend at ${API_BASE}. Make sure the FastAPI server is running.`
+            "Connection to the AI server was interrupted while sending or fetching the image. Please retry in a moment."
           );
         } else {
           setErrorMsg(msg);
@@ -720,7 +761,7 @@ export function BackgroundRemoverStudio() {
         const w = probe.naturalWidth;
         const h = probe.naturalHeight;
         setDimensions({ w, h });
-        if (Math.min(w, h) < 400) {
+        if (Math.min(w, h) < 300) {
           setQualityWarning(
             `Low resolution input (${w}×${h}px). For sharpest cutouts, use an image at least 600px on its shortest side.`
           );
@@ -1742,29 +1783,47 @@ export function BackgroundRemoverStudio() {
 
       {/* Alerts */}
       {qualityWarning && (
-        <div className="mb-5 flex items-start gap-3 rounded-xl border border-amber-300/80 dark:border-amber-800/80 bg-amber-50 dark:bg-amber-950/30 p-3.5 text-sm text-amber-900 dark:text-amber-200">
-          <AlertTriangle className="h-5 w-5 shrink-0 text-amber-500 mt-0.5" />
-          <div>
-            <p className="font-semibold">
-              {qualityWarning.toLowerCase().includes("ram") ||
-              qualityWarning.toLowerCase().includes("mode") ||
-              qualityWarning.toLowerCase().includes("unavailable") ||
-              qualityWarning.toLowerCase().includes("used ")
-                ? "Processing Info"
-                : "Low-Quality Input Warning"}
-            </p>
-            <p className="text-xs mt-0.5 opacity-90">{qualityWarning}</p>
+        <div className="mb-5 flex items-start justify-between gap-3 rounded-xl border border-amber-300/80 dark:border-amber-800/80 bg-amber-50 dark:bg-amber-950/30 p-3.5 text-sm text-amber-900 dark:text-amber-200">
+          <div className="flex items-start gap-3">
+            <AlertTriangle className="h-5 w-5 shrink-0 text-amber-500 mt-0.5" />
+            <div>
+              <p className="font-semibold">
+                {qualityWarning.toLowerCase().includes("ram") ||
+                qualityWarning.toLowerCase().includes("mode") ||
+                qualityWarning.toLowerCase().includes("unavailable") ||
+                qualityWarning.toLowerCase().includes("used ")
+                  ? "Processing Info"
+                  : "Image Quality Tip"}
+              </p>
+              <p className="text-xs mt-0.5 opacity-90">{qualityWarning}</p>
+            </div>
           </div>
+          <button
+            type="button"
+            onClick={() => setQualityWarning(null)}
+            className="shrink-0 text-xs font-medium underline opacity-80 hover:opacity-100"
+          >
+            Dismiss
+          </button>
         </div>
       )}
 
       {errorMsg && (
-        <div className="mb-5 flex items-start gap-3 rounded-xl border border-rose-300/80 dark:border-rose-800/80 bg-rose-50 dark:bg-rose-950/30 p-3.5 text-sm text-rose-900 dark:text-rose-200">
-          <AlertTriangle className="h-5 w-5 shrink-0 text-rose-500 mt-0.5" />
-          <div>
-            <p className="font-semibold">Something went wrong</p>
-            <p className="text-xs mt-0.5 opacity-90">{errorMsg}</p>
+        <div role="alert" className="mb-5 flex items-start justify-between gap-3 rounded-xl border border-rose-300/80 dark:border-rose-800/80 bg-rose-50 dark:bg-rose-950/30 p-3.5 text-sm text-rose-900 dark:text-rose-200">
+          <div className="flex items-start gap-3">
+            <AlertTriangle className="h-5 w-5 shrink-0 text-rose-500 mt-0.5" />
+            <div>
+              <p className="font-semibold">Something went wrong</p>
+              <p className="text-xs mt-0.5 opacity-90">{errorMsg}</p>
+            </div>
           </div>
+          <button
+            type="button"
+            onClick={() => setErrorMsg(null)}
+            className="shrink-0 text-xs font-medium underline opacity-80 hover:opacity-100"
+          >
+            Dismiss
+          </button>
         </div>
       )}
 
