@@ -39,6 +39,10 @@ This guide covers deploying the three parts of **Zenvyra**:
    - `SUPABASE_SERVICE_ROLE_KEY=...`
 7. Deploy and note your Render URL (e.g., `https://zenvyra-api.onrender.com`).
 
+The backend Docker image downloads and caches the default Studio models during
+the image build, so the first user's removal request does not wait for model
+downloads.
+
 ### Option B: Hugging Face Spaces (16 GB RAM Free Tier)
 1. Create a new **Space** on [huggingface.co/spaces](https://huggingface.co/spaces) with **Docker** SDK.
 2. Upload the contents of `backend/` to the Space.

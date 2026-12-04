@@ -451,7 +451,11 @@ def _apply_natural_grain(img_f: np.ndarray, est_noise: float) -> np.ndarray:
     if amp <= 0.0:
         return img_f
     grain = np.empty((img_f.shape[0], img_f.shape[1]), dtype=np.float32)
-    cv2.randn(grain, 0.0, amp)
+    cv2.randn(
+        grain,
+        np.array([[0.0]], dtype=np.float32),
+        np.array([[amp]], dtype=np.float32),
+    )
     grain_rgb = cv2.merge([grain, grain, grain])
     del grain
     out = cv2.add(img_f, grain_rgb)
