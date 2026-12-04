@@ -22,7 +22,7 @@ from app.routers.deps import (
 from app.services.object_remover import process_object_removal
 from app.services.passport_maker import PassportPreset, process_passport_photo
 from app.services.photo_restorer import process_photo_restoration
-from app.services.upscaler import process_upscale
+from app.services.upscaler import UpscaleLimitError, process_upscale
 
 logger = logging.getLogger("zenvyra.api.image_tools")
 settings = get_settings()
@@ -200,8 +200,12 @@ async def remove_background(
 async def upscale_image(
     file: UploadFile = File(...),
     scale: int = Form(2),
-    sharpen: float = Form(1.2),
+    sharpen: float = Form(0.4),
     denoise: float = Form(0.0),
+    fidelity: float = Form(70.0),
+    face_enhance: bool = Form(True),
+    face_strength: float = Form(40.0),
+    keep_grain: bool = Form(True),
     export_format: Literal["png", "jpeg"] = Form("png"),
 ):
     raw_bytes = await read_and_validate_image(file)
@@ -212,20 +216,35 @@ async def upscale_image(
             process_upscale,
             raw_bytes=raw_bytes,
             scale=safe_scale,
-            sharpen=max(0.0, min(sharpen, 3.0)),
-            denoise=max(0.0, min(denoise, 3.0)),
+            sharpen=max(0.0, min(sharpen, 2.0)),
+            denoise=max(0.0, min(denoise, 2.0)),
+            fidelity=max(0.0, min(fidelity, 100.0)),
+            face_enhance=face_enhance,
+            face_strength=max(0.0, min(face_strength, 100.0)),
+            keep_grain=keep_grain,
             export_format=export_format,
         )
+    except UpscaleLimitError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     except UnidentifiedImageError:
         raise HTTPException(status_code=400, detail="Invalid image file.")
     except Exception as exc:
         logger.exception("Upscale failed: %s", exc)
         raise HTTPException(status_code=500, detail="Upscaling failed.")
 
+    extra: dict[str, str] = {
+        "X-Estimated-Noise": f"{result.estimated_noise:.5f}",
+        "X-Faces-Detected": str(result.faces_detected),
+    }
+    if result.denoise_hint:
+        extra["X-Denoise-Hint"] = result.denoise_hint
+
     return Response(
         content=result.image_bytes,
         media_type=result.content_type,
-        headers=image_response_headers(result.width, result.height, result.processing_ms),
+        headers=image_response_headers(
+            result.width, result.height, result.processing_ms, extra
+        ),
     )
 
 

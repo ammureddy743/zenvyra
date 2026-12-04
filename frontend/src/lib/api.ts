@@ -3,6 +3,18 @@ export const API_BASE =
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** Fire-and-forget /health ping to wake sleeping backend instances early. */
+export function warmBackendHealth(): void {
+  if (
+    typeof window !== "undefined" &&
+    window.location.protocol === "https:" &&
+    API_BASE.startsWith("http://")
+  ) {
+    return;
+  }
+  fetch(`${API_BASE}/health`, { cache: "no-store" }).catch(() => {});
+}
+
 // Render's free instances can take close to a minute to wake. Poll for up to
 // 90 seconds so a normal cold start doesn't look like a permanently broken API.
 async function waitForBackendHealth(timeoutMs = 90_000): Promise<boolean> {
@@ -35,6 +47,16 @@ export async function fetchWithBackendWakeup(
   path: string,
   init: RequestInit
 ): Promise<Response> {
+  if (
+    typeof window !== "undefined" &&
+    window.location.protocol === "https:" &&
+    API_BASE.startsWith("http://")
+  ) {
+    throw new Error(
+      `Backend API URL (${API_BASE}) is not configured for HTTPS production. Set NEXT_PUBLIC_API_URL in Vercel and redeploy.`
+    );
+  }
+
   const url = `${API_BASE}${path}`;
   let response = await fetch(url, init).catch(() => null);
 

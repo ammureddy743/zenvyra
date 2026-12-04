@@ -16,11 +16,10 @@ import { BeforeAfterSlider } from "./BeforeAfterSlider";
 import { useCredits } from "./CreditsContext";
 import { useToolHandoff } from "./ToolHandoffContext";
 import { SendToToolBar } from "./SendToToolBar";
+import { fetchWithBackendWakeup, warmBackendHealth } from "@/lib/api";
 
 const MAX_BYTES = 20 * 1024 * 1024;
 const ACCEPTED_TYPES = new Set(["image/jpeg", "image/jpg", "image/png", "image/webp"]);
-const API_BASE =
-  process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "") || "http://localhost:8000";
 
 export function PhotoRestorerStudio() {
   const searchParams = useSearchParams();
@@ -41,6 +40,10 @@ export function PhotoRestorerStudio() {
   const [isProcessing, setIsProcessing] = useState(false);
   const [processingMs, setProcessingMs] = useState<number | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    warmBackendHealth();
+  }, []);
 
   useEffect(() => {
     if (searchParams.get("colorize") === "1") setColorize(true);
@@ -85,7 +88,7 @@ export function PhotoRestorerStudio() {
       formData.append("denoise_strength", String(denoiseStrength));
       formData.append("export_format", exportFormat);
 
-      const res = await fetch(`${API_BASE}/api/v1/restore-photo`, {
+      const res = await fetchWithBackendWakeup("/api/v1/restore-photo", {
         method: "POST",
         body: formData,
       });

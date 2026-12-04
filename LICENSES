@@ -1,0 +1,24 @@
+Zenvyra Image Upscaler — Third-Party Model & Library Licenses
+================================================================
+
+All models used by the Image Upscaler are licensed for commercial and
+open-source use. Non-commercial models (such as CodeFormer) are excluded.
+
+1. Real-ESRGAN (realesr-general-x4v3 / RealESRGAN_x4plus)
+   - Project: https://github.com/xinntao/Real-ESRGAN
+   - ONNX export: https://huggingface.co/CoderViking/realesr-general-x4v3-onnx
+   - License: BSD 3-Clause License
+
+2. GFPGAN v1.4
+   - Project: https://github.com/TencentARC/GFPGAN
+   - ONNX export: https://huggingface.co/Neus/GFPGANv1.4
+   - License: Apache License 2.0
+
+3. OpenCV Zoo YuNet Face Detector (face_detection_yunet_2023mar.onnx)
+   - Project: https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet
+   - License: MIT License
+
+4. Core Python Imaging & Numerical Libraries
+   - Pillow (HPND License), NumPy (BSD 3-Clause), SciPy (BSD 3-Clause),
+     scikit-image (BSD 3-Clause), OpenCV (Apache License 2.0),
+     ONNX Runtime (MIT License)

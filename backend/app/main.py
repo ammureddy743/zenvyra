@@ -49,6 +49,9 @@ app.add_middleware(
         "X-Duration-Sec",
         "X-Click-Remove-Rejected",
         "X-Click-Remove-Reason",
+        "X-Denoise-Hint",
+        "X-Estimated-Noise",
+        "X-Faces-Detected",
     ],
 )
 

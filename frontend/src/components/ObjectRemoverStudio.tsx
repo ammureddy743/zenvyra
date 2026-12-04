@@ -17,11 +17,10 @@ import { BeforeAfterSlider } from "./BeforeAfterSlider";
 import { useCredits } from "./CreditsContext";
 import { useToolHandoff } from "./ToolHandoffContext";
 import { SendToToolBar } from "./SendToToolBar";
+import { fetchWithBackendWakeup, warmBackendHealth } from "@/lib/api";
 
 const MAX_BYTES = 20 * 1024 * 1024;
 const ACCEPTED_TYPES = new Set(["image/jpeg", "image/jpg", "image/png", "image/webp"]);
-const API_BASE =
-  process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "") || "http://localhost:8000";
 
 type MaskPoint = { x: number; y: number; radius: number };
 
@@ -80,6 +79,10 @@ export function ObjectRemoverStudio() {
       setCanRedo(false);
     };
     img.src = url;
+  }, []);
+
+  useEffect(() => {
+    warmBackendHealth();
   }, []);
 
   useEffect(() => {
@@ -249,7 +252,7 @@ export function ObjectRemoverStudio() {
       formData.append("mask", maskBlob, "mask.png");
       formData.append("export_format", exportFormat);
 
-      const res = await fetch(`${API_BASE}/api/v1/remove-object`, {
+      const res = await fetchWithBackendWakeup("/api/v1/remove-object", {
         method: "POST",
         body: formData,
       });

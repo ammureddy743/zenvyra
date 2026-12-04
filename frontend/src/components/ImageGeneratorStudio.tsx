@@ -14,9 +14,7 @@ import {
 } from "lucide-react";
 import { useCredits } from "./CreditsContext";
 import { SendToToolBar } from "./SendToToolBar";
-
-const API_BASE =
-  process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "") || "http://localhost:8000";
+import { fetchWithBackendWakeup, warmBackendHealth } from "@/lib/api";
 
 type MediaMode = "image" | "video";
 type MotionType = "zoom-in" | "zoom-out" | "pan-left" | "pan-right";
@@ -71,7 +69,7 @@ export function ImageGeneratorStudio() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   useEffect(() => {
-    fetch(`${API_BASE}/health`).catch(() => {});
+    warmBackendHealth();
   }, []);
 
   useEffect(() => {
@@ -121,7 +119,7 @@ export function ImageGeneratorStudio() {
         const endpoint =
           targetMode === "video" ? "generate-video" : "generate-image";
 
-        const res = await fetch(`${API_BASE}/api/v1/${endpoint}`, {
+        const res = await fetchWithBackendWakeup(`/api/v1/${endpoint}`, {
           method: "POST",
           body: formData,
         });

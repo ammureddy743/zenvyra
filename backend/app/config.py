@@ -13,6 +13,7 @@ class Settings(BaseSettings):
     )
     max_upload_mb: int = 50
     bg_max_upload_mb: int = 40
+    bg_upscale_max_pixels: int = 64_000_000
     temp_dir: Path = Path("./tmp_uploads")
     file_retention_hours: int = 24
     default_bg_model: str = "pro"
