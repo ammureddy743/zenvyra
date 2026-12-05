@@ -411,7 +411,7 @@ export function BackgroundRemoverStudio() {
   const [feather, setFeather] = useState<number>(0);
   const [smooth, setSmooth] = useState<number>(0);
   const [shiftEdge, setShiftEdge] = useState<number>(0);
-  const [hairDetail, setHairDetail] = useState<number>(50);
+  const [hairDetail, setHairDetail] = useState<number>(100);
 
   const [dropShadowEnabled, setDropShadowEnabled] = useState<boolean>(false);
   const [shadowOpacity, setShadowOpacity] = useState<number>(25);
@@ -1417,7 +1417,7 @@ export function BackgroundRemoverStudio() {
     setFeather(0);
     setSmooth(0);
     setShiftEdge(0);
-    setHairDetail(50);
+    setHairDetail(100);
     setDropShadowEnabled(false);
     setShadowOpacity(25);
     setShadowBlur(30);
@@ -1437,7 +1437,7 @@ export function BackgroundRemoverStudio() {
     setPhotoType(id);
     if (id === "wedding") {
       setTier("portrait");
-      setHairDetail(80);
+      setHairDetail(100);
       setKeepIcc(true);
     } else if (id === "ecommerce") {
       setTier("pro");
@@ -1455,10 +1455,10 @@ export function BackgroundRemoverStudio() {
       setTier("pro");
       setFeather(0);
       setShiftEdge(0);
-      setHairDetail(50);
+      setHairDetail(100);
     } else if (id === "pets") {
       setTier("pro");
-      setHairDetail(80);
+      setHairDetail(100);
     } else if (id === "group") {
       setTier("pro");
       setBatchMode(false);

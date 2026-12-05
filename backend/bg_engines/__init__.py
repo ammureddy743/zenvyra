@@ -271,7 +271,7 @@ def _composite_strips_u8(
                 # Flat solid-colour compositing: use colour-cleaned RGB across the full edge band (0.01 < alpha < 0.97)
                 strip_rgb_f32: np.ndarray | None = np.where(edge[..., None], clean_strip, orig_f32)
             else:
-                w_clean = np.where(edge, np.clip((0.97 - fg_a) / 0.12, 0.0, 1.0), 0.0).astype(np.float32)
+                w_clean = np.where(edge, np.clip((0.82 - fg_a) / 0.27, 0.0, 1.0), 0.0).astype(np.float32)
                 strip_rgb_f32 = (1.0 - w_clean[..., None]) * orig_f32 + w_clean[..., None] * clean_strip
         elif bg is not None or sh_a is not None:
             strip_rgb_f32 = strip_orig_u8.astype(np.float32) / 255.0
@@ -310,7 +310,7 @@ def process_background_removal(
     feather: float = 0.0,
     smooth: float = 0.0,
     shift_edge: int = 0,
-    hair_detail: int = 50,
+    hair_detail: int = 100,
     drop_shadow: bool = False,
     shadow_opacity: int = 25,
     shadow_blur: int = 30,

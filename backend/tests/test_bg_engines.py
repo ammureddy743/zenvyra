@@ -425,6 +425,14 @@ def test_hair_detail_blend_between_mask_and_refined(monkeypatch: pytest.MonkeyPa
     assert np.allclose(out_50, 0.5 * raw_mask + 0.5 * refined, atol=1e-5)
     assert np.allclose(out_100, refined, atol=1e-5)
 
+    # Cleared background regions (refined <= 0.02) must stay 0 even at hair_detail=50
+    stripped_bg = blend_hair_detail(
+        np.array([[0.85]], dtype=np.float32),
+        np.array([[0.0]], dtype=np.float32),
+        50,
+    )
+    assert float(stripped_bg[0, 0]) == 0.0
+
 
 def test_png_flat_solid_color_composite_and_hex_validation(monkeypatch: pytest.MonkeyPatch) -> None:
     raw_bytes, subject = _make_synthetic_png(200, 150)

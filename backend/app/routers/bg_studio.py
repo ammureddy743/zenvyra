@@ -48,7 +48,7 @@ async def create_bg_job(
     feather: float = Form(0.0),
     smooth: float = Form(0.0),
     shift_edge: int = Form(0),
-    hair_detail: int = Form(50),
+    hair_detail: int = Form(100),
     drop_shadow: bool = Form(False),
     shadow_opacity: int = Form(25),
     shadow_blur: int = Form(30),

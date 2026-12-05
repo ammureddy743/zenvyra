@@ -173,7 +173,7 @@ async def remove_background(
             feather=max(0.0, min(feather, 20.0)),
             smooth=max(0.0, min(smooth, 10.0)),
             shift_edge=max(-10, min(shift_edge, 10)),
-            hair_detail=50 if hair_detail is None else max(0, min(hair_detail, 100)),
+            hair_detail=100 if hair_detail is None else max(0, min(hair_detail, 100)),
             drop_shadow=drop_shadow,
             shadow_opacity=max(0, min(shadow_opacity, 60)),
             shadow_blur=max(10, min(shadow_blur, 60)),

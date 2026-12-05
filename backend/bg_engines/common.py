@@ -622,7 +622,7 @@ def apply_consensus(
     # Include wall letters near head/hat where blurry person model mask may bleed slightly (< 0.35)
     only_a_zone = (
         (a_m > 0.35)
-        & (b_m < 0.35)
+        & (b_m < 0.45)
         & ((a_m - b_m) > 0.30)
         & (~thick_person)
         & (dist_to_core >= 3.0)
@@ -649,7 +649,8 @@ def apply_consensus(
         return alpha
 
     soft_disagree = np.clip(ndi.gaussian_filter(disagree.astype(np.float32), sigma=1.2), 0.0, 1.0)
-    return np.clip(alpha * (1.0 - 0.95 * soft_disagree), 0.0, 1.0).astype(np.float32)
+    keep_factor = np.where(soft_disagree > 0.85, 0.0, 1.0 - soft_disagree)
+    return np.clip(alpha * keep_factor, 0.0, 1.0).astype(np.float32)
 
 
 def score_result(
@@ -841,7 +842,7 @@ def blend_hair_detail(raw_mask: np.ndarray, refined: np.ndarray, hair_detail: in
     if raw_mask.shape != refined.shape:
         raw_mask = resize_f32(raw_mask, (refined.shape[1], refined.shape[0]))
     band = ((refined > 0.03) & (refined < 0.97)) | (
-        (raw_mask > 0.03) & (raw_mask < 0.97) & (refined > 0.01)
+        (raw_mask > 0.03) & (raw_mask < 0.97) & (refined > 0.02)
     )
     blended = raw_mask * (1.0 - t) + refined * t
     return np.where(band, np.clip(blended, 0.0, 1.0), refined).astype(np.float32)
