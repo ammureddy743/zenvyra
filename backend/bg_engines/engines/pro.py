@@ -89,7 +89,7 @@ class ProEngine(Engine):
             b = models.segment(img, "u2net_human_seg", 1024)
             models.free()
             area_a, area_b = float((a > 0.5).mean()), float((b > 0.5).mean())
-            if area_a > 0 and 0.3 * area_a <= area_b <= 3.0 * area_a:
+            if area_a > 0 and area_b >= 0.02 and 0.15 * area_a <= area_b <= 3.0 * area_a:
                 union = np.maximum(a, b)
                 used += "+u2net_human_seg"
                 b_valid = b

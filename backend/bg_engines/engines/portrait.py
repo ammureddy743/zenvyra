@@ -28,7 +28,7 @@ class PortraitEngine(Engine):
             try:
                 cand_b = models.segment(img, "u2net_human_seg", 768)
                 area_a, area_b = float((mask_a > 0.5).mean()), float((cand_b > 0.5).mean())
-                if area_a > 0 and 0.4 * area_a <= area_b <= 2.5 * area_a:
+                if area_a > 0 and area_b >= 0.02 and 0.15 * area_a <= area_b <= 2.5 * area_a:
                     mask = np.maximum(mask_a, cand_b)
                     mask_b = cand_b
                     used += "+u2net_human_seg"
