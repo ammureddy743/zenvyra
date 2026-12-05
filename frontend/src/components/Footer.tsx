@@ -18,6 +18,8 @@ const PLATFORM_LINKS = [
   { href: "/#workflow", label: "How It Works" },
   { href: "/#pricing", label: "Pricing" },
   { href: "/#faq", label: "FAQ" },
+  { href: "/privacy", label: "Privacy Policy" },
+  { href: "/terms", label: "Terms of Service" },
 ];
 
 export function Footer() {
@@ -87,7 +89,21 @@ export function Footer() {
 
         <div className="mt-10 pt-6 border-t border-zinc-200/80 dark:border-zinc-800/80 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs text-zinc-500 dark:text-zinc-400">
           <p>© 2026 Zenvyra Studio. All rights reserved.</p>
-          <p>PNG and JPEG photos • MP4 or WebM video exports</p>
+          <div className="flex flex-wrap items-center gap-4">
+            <Link
+              href="/privacy"
+              className="hover:text-violet-600 dark:hover:text-violet-400 underline-offset-4 hover:underline transition-colors"
+            >
+              Privacy Policy
+            </Link>
+            <Link
+              href="/terms"
+              className="hover:text-violet-600 dark:hover:text-violet-400 underline-offset-4 hover:underline transition-colors"
+            >
+              Terms of Service
+            </Link>
+            <span>PNG and JPEG photos • MP4 or WebM video exports</span>
+          </div>
         </div>
       </div>
     </footer>

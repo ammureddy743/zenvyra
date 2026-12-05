@@ -40,7 +40,7 @@ export default function PrivacyPage() {
         </h2>
         <p>
           We use Supabase for authentication and database storage, Vercel for
-          frontend hosting, and Render for AI image processing.
+          frontend hosting, and Google Cloud Run for AI image processing.
         </p>
       </section>
 

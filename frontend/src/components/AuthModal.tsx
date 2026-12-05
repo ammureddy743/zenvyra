@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import React, { useState } from "react";
 import { Loader2, Mail, X } from "lucide-react";
 import { useAuth } from "./AuthContext";
@@ -180,6 +181,18 @@ export function AuthModal({ open, onClose }: AuthModalProps) {
         >
           Continue with Google
         </button>
+
+        <p className="mt-4 text-center text-[11px] text-zinc-500 dark:text-zinc-400">
+          By signing in, you agree to our{" "}
+          <Link href="/privacy" onClick={onClose} className="underline hover:text-violet-600 dark:hover:text-violet-400">
+            Privacy Policy
+          </Link>{" "}
+          and{" "}
+          <Link href="/terms" onClick={onClose} className="underline hover:text-violet-600 dark:hover:text-violet-400">
+            Terms of Service
+          </Link>
+          .
+        </p>
       </div>
     </div>
   );
