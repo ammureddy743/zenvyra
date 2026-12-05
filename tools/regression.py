@@ -81,6 +81,8 @@ def _write_csv(rows: list[dict[str, object]], csv_path: Path) -> None:
         "fragment_count",
         "area_ratio",
         "halo_score",
+        "halo_black",
+        "halo_white",
         "fringe_score",
         "ok",
         "quality_warning",
@@ -107,7 +109,7 @@ def _write_html(rows: list[dict[str, object]], html_path: Path) -> None:
         "img{max-height:84px;max-width:120px;border-radius:4px;border:1px solid #3f3f46}"
         "</style></head><body><h1>Zenvyra BG Removal Regression Report</h1><table>",
         "<thead><tr><th>Preview (Gray)</th><th>Image</th><th>Tier</th><th>Used</th><th>Model</th>"
-        "<th>ms</th><th>Frags</th><th>Area Ratio</th><th>Halo</th><th>Fringe</th><th>OK</th><th>Warning</th></tr></thead><tbody>",
+        "<th>ms</th><th>Frags</th><th>Area Ratio</th><th>Halo</th><th>Black halo</th><th>White halo</th><th>Fringe</th><th>OK</th><th>Warning</th></tr></thead><tbody>",
     ]
     for r in sorted_rows:
         cls = "ok" if r["ok"] else "fail"
@@ -124,6 +126,8 @@ def _write_html(rows: list[dict[str, object]], html_path: Path) -> None:
             f"<td>{r['fragment_count']}</td>"
             f"<td>{r['area_ratio']}</td>"
             f"<td>{r['halo_score']}</td>"
+            f"<td>{r.get('halo_black', 0)}</td>"
+            f"<td>{r.get('halo_white', 0)}</td>"
             f"<td>{r['fringe_score']}</td>"
             f"<td>{'PASS' if r['ok'] else 'FAIL'}</td>"
             f"<td>{html.escape(str(r['quality_warning'] or ''))}</td>"
@@ -227,6 +231,8 @@ def main() -> int:
                     "fragment_count": sc.get("fragment_count", 0),
                     "area_ratio": sc.get("area_ratio", 0.0),
                     "halo_score": sc.get("halo_score", 0.0),
+                    "halo_black": sc.get("halo_black", 0.0),
+                    "halo_white": sc.get("halo_white", 0.0),
                     "fringe_score": sc.get("fringe_score", 0.0),
                     "ok": ok,
                     "quality_warning": res.quality_warning or "",
@@ -239,6 +245,7 @@ def main() -> int:
 
     report_csv = out_dir / "report.csv"
     report_html = out_dir / "report.html"
+    rows.sort(key=lambda r: (bool(r["ok"]), str(r["image"]), str(r["tier"])))
     _write_csv(rows, report_csv)
     _write_html(rows, report_html)
 

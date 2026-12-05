@@ -24,6 +24,8 @@ from PIL import Image, ImageOps
 from . import models
 from .common import (
     analyze,
+    decontaminate,
+    defringe_light_bg,
     available_ram_gb,
     blend_hair_detail,
     compute_drop_shadow_alpha,
@@ -414,6 +416,22 @@ def process_background_removal(
             out_rgb_work = resize_f32(out.rgb, work_img.size[::-1]) if out.rgb.shape[:2] != (work_img.height, work_img.width) else out.rgb
             first_mask = raw_mask if raw_mask is not None else out.alpha
             score = score_result(out_rgb_work, refined_work, first_mask, analyze(out_rgb_work, first_mask))
+            if used == "pro" and not score.get("natural_ok", True):
+                retry_log: list[str] = []
+                retry_rgb, retry_alpha = defringe_light_bg(
+                    out_rgb_work, refined_work, analyze(out_rgb_work, first_mask), retry_log,
+                    luma_margin=0.05, blend_weight=0.8,
+                )
+                retry_rgb = decontaminate(retry_rgb, retry_alpha)
+                retry_score = score_result(retry_rgb, retry_alpha, first_mask, analyze(retry_rgb, first_mask))
+                if _score_rank(retry_score) >= _score_rank(score):
+                    out.rgb = retry_rgb
+                    out.alpha = retry_alpha
+                    out_rgb_work, refined_work, score = retry_rgb, retry_alpha, retry_score
+                    out.log.extend(retry_log)
+                    out.log.append("natural_retry: kept stronger edge cleanup")
+                else:
+                    out.log.append("natural_retry: kept original edge cleanup")
             out.log.append(f"score: {score}")
 
             if not score["ok"] and used in _NEXT_TIER:

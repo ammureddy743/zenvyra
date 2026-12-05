@@ -51,5 +51,6 @@ class PortraitEngine(Engine):
         alpha = safe_step("keep_main_subject", alpha, lambda a: keep_main_subject(a, rgb, 0.05, log), 0.35, log)
         rgb, alpha = defringe_light_bg(rgb, alpha, stats, log)   # skips itself when not needed
         alpha = safe_step("remove_foreign_fringe", alpha, lambda a: remove_foreign_fringe(rgb, a, thick_safe, log), 0.05, log)
+        alpha = np.where(alpha < np.float32(0.02), np.float32(0.0), alpha).astype(np.float32)
         rgb = decontaminate(rgb, alpha)
         return EngineOutput(rgb, alpha, used, log)
