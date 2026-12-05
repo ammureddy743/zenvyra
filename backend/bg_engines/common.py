@@ -145,7 +145,7 @@ def _uncertain_boxes(band: np.ndarray, merge_gap: int = 64, max_boxes: int = 12)
         boxes[i] = [min(boxes[i][0], boxes[j][0]), min(boxes[i][1], boxes[j][1]),
                     max(boxes[i][2], boxes[j][2]), max(boxes[i][3], boxes[j][3])]
         boxes.pop(j)
-    return [tuple(box) for box in boxes]
+    return [(box[0], box[1], box[2], box[3]) for box in boxes]
 
 
 def _matting_budget(tier: str) -> float:
@@ -171,7 +171,7 @@ def refine_with_matting(
     started = clock()
     h, w = mask.shape
     max_cap = 800 if tier == "ultra" else 448
-    side_cap = min(max_cap, max(64, int(work_side)))
+    side_cap = min(max_cap, max(64, work_side))
     uncertain = (mask > 0.08) & (mask < 0.85)
     band = ndi.binary_dilation(uncertain, iterations=2)
     if float(band.mean()) < 0.004:
