@@ -376,7 +376,7 @@ def process_background_removal(
             return safe_step(
                 "remove_bg_text",
                 rw,
-                lambda a: remove_background_text(a, e_out.log),
+                lambda a: remove_background_text(a, e_out.log, rgb=e_out.rgb),
                 0.45,
                 e_out.log,
             )

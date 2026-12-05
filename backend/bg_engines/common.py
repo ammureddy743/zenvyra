@@ -399,6 +399,7 @@ def remove_background_text(
     alpha: np.ndarray,
     log: list[str] | None = None,
     min_rel_core: float = 0.10,
+    rgb: np.ndarray | None = None,
 ) -> np.ndarray:
     """Drop detached background text, letters, and signs while preserving subjects and attached limbs/hair."""
     _, size = small_side(alpha.shape, target=1000)
@@ -424,9 +425,16 @@ def remove_background_text(
         return alpha
     main_cores = np.isin(lab, keep_ids)
 
-    # Full geodesic propagation inside confident subject pixels keeps limbs/handles intact,
-    # while never jumping across soft wall haze into detached letters, logos, or wall signs.
-    attached = ndi.binary_dilation(main_cores, iterations=-1, mask=(a > 0.45)) | main_cores
+    attach_mask = a > 0.45
+    if rgb is not None:
+        rgb_s = resize_f32(rgb, size)
+        bg_rgb_s, _ = _local_bg_map(rgb_s, a, 0.5)
+        wall_gap = np.linalg.norm(rgb_s - bg_rgb_s, axis=-1) < 0.11
+        attach_mask = attach_mask & ((~wall_gap) | main_cores)
+
+    # Full geodesic propagation inside confident non-wall subject pixels keeps limbs intact,
+    # while never jumping across background-colored gaps into nearby wall letters or logos.
+    attached = ndi.binary_dilation(main_cores, iterations=-1, mask=attach_mask) | main_cores
     # Recover soft edge hair/feather connected to the subject, plus a 1px guard margin.
     n_hair = max(2, round(0.004 * min(a.shape)))
     soft_attached = ndi.binary_dilation(attached, iterations=n_hair, mask=(a > 0.03)) | attached
@@ -611,7 +619,14 @@ def apply_consensus(
     # Only protect thick regions confirmed by the person model so background shelves/props
     # grabbed solely by the general model are not immune to consensus cleanup.
     thick_person = ndi.binary_opening(b_m > 0.75, structure=np.ones((2 * r_thick + 1, 2 * r_thick + 1)))
-    only_a_zone = (a_m > 0.35) & (b_m < 0.20) & (~thick_person) & (dist_to_b >= 2.0)
+    # Include wall letters near head/hat where blurry person model mask may bleed slightly (< 0.35)
+    only_a_zone = (
+        (a_m > 0.35)
+        & (b_m < 0.35)
+        & ((a_m - b_m) > 0.30)
+        & (~thick_person)
+        & (dist_to_core >= 3.0)
+    )
     far_seed = only_a_zone & (dist_to_b >= max(6.0, 0.012 * min(h, w)))
     attached_prop_a = (
         ndi.binary_dilation(far_seed, iterations=-1, mask=only_a_zone) | far_seed
@@ -628,7 +643,7 @@ def apply_consensus(
         & (~thick_person)
     )
     # 2. High-confidence wall letters, signs, or studio props grabbed only by general model A
-    extra_bg_from_a = only_a_zone & (((u_m < 0.92) & (dist_to_b >= 3.0)) | attached_prop_a)
+    extra_bg_from_a = only_a_zone & (((u_m < 0.92) & (dist_to_b >= 2.0)) | attached_prop_a)
     disagree = disagree_soft | extra_bg_from_a
     if not disagree.any():
         return alpha

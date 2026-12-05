@@ -699,7 +699,7 @@ def test_consensus_strips_attached_shelf_and_wall_text_from_general_model(
     hat = ((xx - 155) ** 2 / 36 ** 2 + (yy - 95) ** 2 / 24 ** 2) <= 1.0
     # Attached background shelf touching bottom-left of body (confident in general model only)
     shelf = (xx >= 55) & (xx <= 155) & (yy >= 200) & (yy <= 300) & (~body)
-    # Pinkish wall sign near the hat (moderately confident in general model only)
+    # Pinkish wall sign near the hat with slight person-model halo bleed (< 0.35)
     wall_text = (xx >= 90) & (xx <= 125) & (yy >= 75) & (yy <= 105) & (~hat)
 
     rgb = np.full((h, w, 3), 240, dtype=np.uint8)
@@ -710,8 +710,9 @@ def test_consensus_strips_attached_shelf_and_wall_text_from_general_model(
 
     mask_a = (body | hat).astype(np.float32)
     mask_a[shelf] = 0.96
-    mask_a[wall_text] = 0.78
+    mask_a[wall_text] = 0.85
     mask_b = (body | hat).astype(np.float32)
+    mask_b[wall_text] = 0.28
 
     def fake_seg(im: Image.Image, model: str, _max_side: int) -> np.ndarray:
         sw, sh = im.size
@@ -730,6 +731,36 @@ def test_consensus_strips_attached_shelf_and_wall_text_from_general_model(
     assert float(out.alpha[wall_text].mean()) < 0.15
     assert float(out.alpha[hat].mean()) > 0.90
     assert float(out.alpha[body].mean()) > 0.95
+
+
+def test_remove_background_text_breaks_across_wall_color_gap() -> None:
+    from bg_engines.common import remove_background_text
+
+    h, w = 240, 240
+    yy, xx = np.mgrid[:h, :w]
+    head = ((xx - 150) ** 2 + (yy - 110) ** 2) <= 36 ** 2
+    torso = ((xx - 150) ** 2 / 55 ** 2 + (yy - 190) ** 2 / 48 ** 2) <= 1.0
+    pom = ((xx - 150) ** 2 + (yy - 66) ** 2) <= 8 ** 2
+    # Thin wall text stroke (<= 5 px tall, eroded by binary_opening) bridged by alpha=0.55 smear
+    wall_letter = (xx >= 52) & (xx <= 98) & (yy >= 108) & (yy <= 112)
+    wall_bridge = (xx >= 98) & (xx <= 116) & (yy >= 108) & (yy <= 112) & (~head)
+
+    rgb = np.full((h, w, 3), 0.94, dtype=np.float32)
+    rgb[head] = (0.18, 0.20, 0.25)
+    rgb[torso] = (0.12, 0.22, 0.35)
+    rgb[pom] = (0.95, 0.55, 0.15)
+    rgb[wall_letter] = (0.90, 0.45, 0.48)
+    # wall_bridge intentionally stays wall-colored (0.94) despite alpha=0.55 smear
+
+    alpha = (head | torso | pom).astype(np.float32)
+    alpha[wall_letter] = 0.92
+    alpha[wall_bridge] = 0.55
+
+    cleaned = remove_background_text(alpha, rgb=rgb)
+    assert float(cleaned[wall_letter].mean()) < 0.05
+    assert float(cleaned[head].mean()) > 0.98
+    assert float(cleaned[torso].mean()) > 0.98
+    assert float(cleaned[pom].mean()) > 0.95
 
 
 def test_score_result_flags_fragments_and_passes_clean() -> None:
