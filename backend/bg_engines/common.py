@@ -424,17 +424,17 @@ def remove_background_text(
         return alpha
     main_cores = np.isin(lab, keep_ids)
 
-    # Full geodesic propagation inside strong subject pixels keeps thin limbs/handles/straps intact,
-    # while never jumping across background gaps into detached letters, words, or wall signs.
-    attached = ndi.binary_dilation(main_cores, iterations=-1, mask=(a > 0.35)) | main_cores
-    # Recover soft edge hair/feather connected to the subject, plus a 3px guard margin so edges aren't dimmed.
-    n_hair = max(2, round(0.008 * min(a.shape)))
+    # Full geodesic propagation inside confident subject pixels keeps limbs/handles intact,
+    # while never jumping across soft wall haze into detached letters, logos, or wall signs.
+    attached = ndi.binary_dilation(main_cores, iterations=-1, mask=(a > 0.45)) | main_cores
+    # Recover soft edge hair/feather connected to the subject, plus a 1px guard margin.
+    n_hair = max(2, round(0.004 * min(a.shape)))
     soft_attached = ndi.binary_dilation(attached, iterations=n_hair, mask=(a > 0.03)) | attached
     fg_any = a > 0.03
     if not (fg_any & ~soft_attached).any():
         return alpha
 
-    safe_zone = ndi.binary_dilation(soft_attached, iterations=3)
+    safe_zone = ndi.binary_dilation(soft_attached, iterations=1)
     keep_full = resize_f32(
         ndi.gaussian_filter(safe_zone.astype(np.float32), 1.0),
         (alpha.shape[1], alpha.shape[0]),
@@ -592,30 +592,49 @@ def apply_consensus(
     u_m = resize_f32(union_alpha, (w, h)) if union_alpha.shape != alpha.shape else union_alpha
 
     r_erode = max(2, round(0.005 * min(h, w)))
-    core = ndi.binary_erosion(alpha > 0.95, iterations=r_erode)
-    if not core.any():
-        core = alpha > 0.92
+    agreed_core = ndi.binary_erosion((a_m > 0.85) & (b_m > 0.5), iterations=r_erode)
+    b_core = ndi.binary_erosion(b_m > 0.8, iterations=max(1, r_erode // 2))
+    core = agreed_core if agreed_core.any() else (b_core if b_core.any() else alpha > 0.92)
     dist_to_core = (
         cast(np.ndarray, ndi.distance_transform_edt(~core, return_distances=True, return_indices=False))
         if core.any()
         else np.full((h, w), 100.0, dtype=np.float32)
     )
+    b_solid = b_m > 0.5
+    dist_to_b = (
+        cast(np.ndarray, ndi.distance_transform_edt(~b_solid, return_distances=True, return_indices=False))
+        if b_solid.any()
+        else np.full((h, w), 100.0, dtype=np.float32)
+    )
 
     r_thick = max(3, round(0.015 * min(u_m.shape)))
-    thick_union = ndi.binary_opening(u_m > 0.8, structure=np.ones((2 * r_thick + 1, 2 * r_thick + 1)))
+    # Only protect thick regions confirmed by the person model so background shelves/props
+    # grabbed solely by the general model are not immune to consensus cleanup.
+    thick_person = ndi.binary_opening(b_m > 0.75, structure=np.ones((2 * r_thick + 1, 2 * r_thick + 1)))
+    only_a_zone = (a_m > 0.35) & (b_m < 0.20) & (~thick_person) & (dist_to_b >= 2.0)
+    far_seed = only_a_zone & (dist_to_b >= max(6.0, 0.012 * min(h, w)))
+    attached_prop_a = (
+        ndi.binary_dilation(far_seed, iterations=-1, mask=only_a_zone) | far_seed
+        if far_seed.any()
+        else np.zeros((h, w), dtype=bool)
+    )
 
-    disagree = (
+    # 1. Classic soft disagreements from either model outside solid agreed cores
+    disagree_soft = (
         (np.abs(a_m - b_m) > 0.4)
         & (u_m > 0.03)
         & (u_m < 0.9)
         & (dist_to_core >= 3)
-        & (~thick_union)
+        & (~thick_person)
     )
+    # 2. High-confidence wall letters, signs, or studio props grabbed only by general model A
+    extra_bg_from_a = only_a_zone & (((u_m < 0.92) & (dist_to_b >= 3.0)) | attached_prop_a)
+    disagree = disagree_soft | extra_bg_from_a
     if not disagree.any():
         return alpha
 
-    soft_disagree = np.clip(ndi.gaussian_filter(disagree.astype(np.float32), sigma=1.5), 0.0, 1.0)
-    return np.clip(alpha * (1.0 - 0.7 * soft_disagree), 0.0, 1.0).astype(np.float32)
+    soft_disagree = np.clip(ndi.gaussian_filter(disagree.astype(np.float32), sigma=1.2), 0.0, 1.0)
+    return np.clip(alpha * (1.0 - 0.95 * soft_disagree), 0.0, 1.0).astype(np.float32)
 
 
 def score_result(

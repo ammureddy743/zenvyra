@@ -688,6 +688,50 @@ def test_consensus_removes_model_a_soft_region_keeps_model_b_thick_hat(
     assert float(out.alpha[hat].mean()) > 0.90
 
 
+def test_consensus_strips_attached_shelf_and_wall_text_from_general_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from bg_engines.engines.pro import ProEngine
+
+    h, w = 320, 320
+    yy, xx = np.mgrid[:h, :w]
+    body = ((xx - 190) ** 2 / 55 ** 2 + (yy - 205) ** 2 / 85 ** 2) <= 1.0
+    hat = ((xx - 155) ** 2 / 36 ** 2 + (yy - 95) ** 2 / 24 ** 2) <= 1.0
+    # Attached background shelf touching bottom-left of body (confident in general model only)
+    shelf = (xx >= 55) & (xx <= 155) & (yy >= 200) & (yy <= 300) & (~body)
+    # Pinkish wall sign near the hat (moderately confident in general model only)
+    wall_text = (xx >= 90) & (xx <= 125) & (yy >= 75) & (yy <= 105) & (~hat)
+
+    rgb = np.full((h, w, 3), 240, dtype=np.uint8)
+    rgb[body] = (32, 52, 74)
+    rgb[hat] = (246, 245, 242)
+    rgb[shelf] = (155, 150, 148)
+    rgb[wall_text] = (232, 165, 160)
+
+    mask_a = (body | hat).astype(np.float32)
+    mask_a[shelf] = 0.96
+    mask_a[wall_text] = 0.78
+    mask_b = (body | hat).astype(np.float32)
+
+    def fake_seg(im: Image.Image, model: str, _max_side: int) -> np.ndarray:
+        sw, sh = im.size
+        src = mask_b if model == "u2net_human_seg" else mask_a
+        return np.asarray(
+            Image.fromarray(src, mode="F").resize((sw, sh), Image.Resampling.BILINEAR),
+            dtype=np.float32,
+        )
+
+    monkeypatch.setattr(models, "segment", fake_seg)
+    monkeypatch.setattr("bg_engines.engines.pro.available_ram_gb", lambda: 8.0)
+    monkeypatch.setattr("bg_engines.engines.pro._preview_has_face", lambda *_args: True)
+
+    out = ProEngine().run(Image.fromarray(rgb, mode="RGB"))
+    assert float(out.alpha[shelf].mean()) < 0.10
+    assert float(out.alpha[wall_text].mean()) < 0.15
+    assert float(out.alpha[hat].mean()) > 0.90
+    assert float(out.alpha[body].mean()) > 0.95
+
+
 def test_score_result_flags_fragments_and_passes_clean() -> None:
     from bg_engines.common import score_result
 

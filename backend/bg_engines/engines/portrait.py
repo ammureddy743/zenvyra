@@ -44,11 +44,12 @@ class PortraitEngine(Engine):
         stats = analyze(rgb_preview, mask_preview)
         log.append(f"analysis: {stats}")
         alpha = refine_with_matting(rgb, mask, work_side=512, tier=self.tier, log=log)
-        alpha = safe_step("consensus", alpha, lambda a: apply_consensus(a, mask_a, mask_b, mask, log), 0.04, log)
-        alpha = restore_thick_regions(alpha, mask, log)
+        alpha = safe_step("consensus", alpha, lambda a: apply_consensus(a, mask_a, mask_b, mask, log), 0.65, log)
+        thick_safe = np.maximum(np.minimum(mask_a, mask_b), mask_b) if mask_b is not None else mask
+        alpha = restore_thick_regions(alpha, thick_safe, log)
         alpha = safe_step("remove_specks", alpha, lambda a: remove_specks(a, 0.02), 0.10, log)
         alpha = safe_step("keep_main_subject", alpha, lambda a: keep_main_subject(a, rgb, 0.05, log), 0.35, log)
         rgb, alpha = defringe_light_bg(rgb, alpha, stats, log)   # skips itself when not needed
-        alpha = safe_step("remove_foreign_fringe", alpha, lambda a: remove_foreign_fringe(rgb, a, mask, log), 0.05, log)
+        alpha = safe_step("remove_foreign_fringe", alpha, lambda a: remove_foreign_fringe(rgb, a, thick_safe, log), 0.05, log)
         rgb = decontaminate(rgb, alpha)
         return EngineOutput(rgb, alpha, used, log)
