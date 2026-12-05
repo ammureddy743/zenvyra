@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import numpy as np
-import cv2
 from PIL import Image
 
 from .. import models
@@ -10,36 +9,6 @@ from ..common import (analyze, apply_consensus, available_ram_gb, clean_hair_wal
                       remove_foreign_fringe, remove_specks, restore_thick_regions, safe_step)
 from .base import Engine, EngineOutput
 from ..runtime import timed
-
-
-def _preview_has_face(preview: Image.Image, person_mask: np.ndarray) -> bool:
-    """Cheap 512px face signal using Haar when present and a skin-region fallback."""
-    rgb = np.asarray(preview.convert("RGB"), dtype=np.uint8)
-    try:
-        cascade_type = getattr(cv2, "CascadeClassifier", None)
-        cascade_path = getattr(getattr(cv2, "data", None), "haarcascades", "")
-        if cascade_type is not None and cascade_path:
-            detector = cascade_type(cascade_path + "haarcascade_frontalface_default.xml")
-            faces = detector.detectMultiScale(
-                cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY),
-                scaleFactor=1.15,
-                minNeighbors=4,
-                minSize=(18, 18),
-            )
-            if len(faces) > 0:
-                return True
-    except Exception:
-        pass
-
-    ycbcr = np.asarray(Image.fromarray(rgb, mode="RGB").convert("YCbCr"))
-    cb, cr = ycbcr[:, :, 1], ycbcr[:, :, 2]
-    skin = (cb >= 77) & (cb <= 127) & (cr >= 133) & (cr <= 173)
-    subject = person_mask > 0.5
-    ys = np.where(subject)[0]
-    if ys.size == 0:
-        return False
-    upper = subject & (np.arange(subject.shape[0])[:, None] <= int(ys.min() + 0.45 * (ys.max() - ys.min())))
-    return int((skin & upper).sum()) >= max(24, int(subject.sum() * 0.015))
 
 
 class ProEngine(Engine):
@@ -65,28 +34,10 @@ class ProEngine(Engine):
             log.append("union: skipped person model (low RAM)")
             return union, used, a, None
         try:
-            preview = img.copy()
-            preview.thumbnail((512, 512), Image.Resampling.LANCZOS)
-            b_preview = models.segment(preview, "u2net_human_seg", 512)
-            a_preview = np.asarray(
-                Image.fromarray(a.astype(np.float32), mode="F").resize(
-                    preview.size, Image.Resampling.BICUBIC
-                ),
-                dtype=np.float32,
-            )
-            area_a_preview = float((a_preview > 0.5).mean())
-            area_b_preview = float((b_preview > 0.5).mean())
-            face_found = _preview_has_face(preview, b_preview)
-
-            run_full_person = face_found or (
-                area_b_preview > 0 and area_a_preview < 0.60 * area_b_preview
-            )
-            if not run_full_person:
-                models.free()
-                log.append("union: skipped full person model (preview found no face and masks agree)")
-                return union, used, a, None
-
-            b = models.segment(img, "u2net_human_seg", 1024)
+            # Always include the person model when resources allow. Face detectors and
+            # low-resolution mask agreement can miss hair, profile faces, and fine
+            # person details, so they must not decide whether the detail mask runs.
+            b = models.segment(img, "u2net_human_seg", 768)
             models.free()
             area_a, area_b = float((a > 0.5).mean()), float((b > 0.5).mean())
             if area_a > 0 and area_b >= 0.02 and 0.15 * area_a <= area_b <= 3.0 * area_a:

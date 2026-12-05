@@ -23,6 +23,18 @@ class QuickEngine(Engine):
         model_name = "u2netp" if low_ram else "isnet-general-use"
         max_side = 960 if low_ram else 1024
         mask = models.segment(img, model_name, max_side)
+        # Add the person-specific mask when memory allows so the fastest tier still
+        # keeps hair and face silhouettes that the general model can miss.
+        if not low_ram:
+            try:
+                person_mask = models.segment(img, "u2net_human_seg", 512)
+                if float((person_mask > 0.5).mean()) >= 0.02:
+                    mask = np.maximum(mask, person_mask)
+                    model_name += "+u2net_human_seg"
+                else:
+                    log.append("quick: ignored empty person mask")
+            except Exception as exc:
+                log.append(f"quick: person mask unavailable ({exc!r})")
         models.free()
         alpha = safe_step("remove_specks", mask, lambda a: remove_specks(a, 0.02), 0.10, log)
         rgb = decontaminate(rgb, alpha)
