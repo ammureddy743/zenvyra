@@ -331,7 +331,7 @@ def defringe_light_bg(rgb: np.ndarray, alpha: np.ndarray, stats: dict, log: list
     wallness = 1.0 - np.clip((dist_bg - 0.06) / 0.24, 0.0, 1.0)
     wallness = wallness * wallness * (3.0 - 2.0 * wallness)
     bright_gate = np.clip((lum - 0.42) / 0.18, 0.0, 1.0)
-    a_clean = np.minimum(alpha, a_diff) * (1.0 - 0.50 * wallness * bright_gate)
+    a_clean = np.minimum(alpha, a_diff) * (1.0 - 0.85 * wallness * bright_gate)
 
     w_a = np.clip(ndi.gaussian_filter(eligible.astype(np.float32), 1.0) * 1.4, 0.0, 1.0)
     new_alpha = (1.0 - w_a) * alpha + w_a * a_clean
