@@ -616,15 +616,31 @@ def apply_consensus(
     )
 
     r_thick = max(3, round(0.015 * min(u_m.shape)))
-    # Only protect thick regions confirmed by the person model so background shelves/props
-    # grabbed solely by the general model are not immune to consensus cleanup.
+    # Protect thick person regions confirmed by B, plus thick clothing (white dress/skirt)
+    # caught by A inside the portrait envelope (below a torso core or between people).
     thick_person = ndi.binary_opening(b_m > 0.75, structure=np.ones((2 * r_thick + 1, 2 * r_thick + 1)))
-    # Include wall letters near head/hat where blurry person model mask may bleed slightly (< 0.35)
+    thick_a = ndi.binary_opening(a_m > 0.70, structure=np.ones((2 * r_thick + 1, 2 * r_thick + 1)))
+    b_solid_eroded = ndi.binary_erosion(b_m > 0.75, iterations=max(2, round(0.015 * min(h, w))))
+    above_b = np.maximum.accumulate(b_solid_eroded, axis=0) if b_solid_eroded.any() else np.zeros((h, w), dtype=bool)
+    has_left = np.maximum.accumulate(b_solid, axis=1)
+    has_right = np.maximum.accumulate(b_solid[:, ::-1], axis=1)[:, ::-1]
+    portrait_envelope = above_b | (has_left & has_right)
+
+    clothing_from_a = np.zeros((h, w), dtype=bool)
+    cand_cloth = thick_a & (b_m < 0.45)
+    if cand_cloth.any():
+        c_lab, c_n = ndi.label(cand_cloth)
+        for i in range(1, c_n + 1):
+            comp = c_lab == i
+            if float((comp & portrait_envelope).sum()) >= 0.60 * float(comp.sum()):
+                clothing_from_a |= comp
+
+    protected = thick_person | clothing_from_a
     only_a_zone = (
         (a_m > 0.35)
         & (b_m < 0.45)
         & ((a_m - b_m) > 0.30)
-        & (~thick_person)
+        & (~protected)
         & (dist_to_core >= 3.0)
     )
     far_seed = only_a_zone & (dist_to_b >= max(6.0, 0.012 * min(h, w)))
@@ -640,7 +656,7 @@ def apply_consensus(
         & (u_m > 0.03)
         & (u_m < 0.9)
         & (dist_to_core >= 3)
-        & (~thick_person)
+        & (~protected)
     )
     # 2. High-confidence wall letters, signs, or studio props grabbed only by general model A
     extra_bg_from_a = only_a_zone & (((u_m < 0.92) & (dist_to_b >= 2.0)) | attached_prop_a)

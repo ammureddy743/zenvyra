@@ -109,7 +109,7 @@ class ProEngine(Engine):
         log.append(f"analysis: {stats}")
         alpha = refine_with_matting(rgb, union, work_side=self.matting_side, tier=self.tier, log=log)
         alpha = safe_step("consensus", alpha, lambda a: apply_consensus(a, mask_a, mask_b, union, log), 0.65, log)
-        thick_safe = np.maximum(np.minimum(mask_a, mask_b), mask_b) if mask_b is not None else union
+        thick_safe = np.where((alpha > 0.35) | ((mask_b if mask_b is not None else union) > 0.5), union, mask_b if mask_b is not None else union)
         alpha = restore_thick_regions(alpha, thick_safe, log)     # hat / white dress safety net without restoring BG props
         alpha = safe_step("remove_specks", alpha, lambda a: remove_specks(a, 0.02), 0.10, log)
         alpha = safe_step("keep_main_subject", alpha, lambda a: keep_main_subject(a, rgb, 0.05, log), 0.35, log)

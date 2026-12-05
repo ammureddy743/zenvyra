@@ -771,6 +771,50 @@ def test_remove_background_text_breaks_across_wall_color_gap() -> None:
     assert float(cleaned[pom].mean()) > 0.95
 
 
+def test_consensus_preserves_white_skirt_when_person_model_misses_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from bg_engines.engines.portrait import PortraitEngine
+    from bg_engines.engines.pro import ProEngine
+
+    h, w = 320, 320
+    yy, xx = np.mgrid[:h, :w]
+    dad = (xx >= 50) & (xx <= 115) & (yy >= 80) & (yy <= 319)
+    boy = (xx >= 210) & (xx <= 265) & (yy >= 130) & (yy <= 319)
+    girl_top = (xx >= 130) & (xx <= 195) & (yy >= 120) & (yy <= 215)
+    white_skirt = (xx >= 122) & (xx <= 202) & (yy >= 210) & (yy <= 319)
+    wall_text = (xx >= 140) & (xx <= 185) & (yy >= 45) & (yy <= 52)
+
+    rgb = np.full((h, w, 3), 240, dtype=np.uint8)
+    rgb[dad] = (170, 210, 175)
+    rgb[boy] = (165, 205, 170)
+    rgb[girl_top] = (205, 45, 55)
+    rgb[white_skirt] = (238, 236, 232)
+    rgb[wall_text] = (225, 130, 130)
+
+    mask_a = (dad | boy | girl_top | white_skirt).astype(np.float32)
+    mask_a[wall_text] = 0.85
+    mask_b = (dad | boy | girl_top).astype(np.float32)
+
+    def fake_seg(im: Image.Image, model: str, _max_side: int) -> np.ndarray:
+        src = mask_b if model == "u2net_human_seg" else mask_a
+        return np.asarray(
+            Image.fromarray(src, mode="F").resize(im.size, Image.Resampling.BILINEAR),
+            dtype=np.float32,
+        )
+
+    monkeypatch.setattr(models, "segment", fake_seg)
+    monkeypatch.setattr("bg_engines.engines.pro.available_ram_gb", lambda: 8.0)
+    monkeypatch.setattr("bg_engines.engines.pro._preview_has_face", lambda *_args: True)
+    monkeypatch.setattr("bg_engines.engines.portrait.available_ram_gb", lambda: 8.0)
+
+    for engine in (PortraitEngine(), ProEngine()):
+        out = engine.run(Image.fromarray(rgb, mode="RGB"))
+        assert float(out.alpha[white_skirt].mean()) > 0.85
+        assert float(out.alpha[girl_top].mean()) > 0.95
+        assert float(out.alpha[wall_text].mean()) < 0.15
+
+
 def test_score_result_flags_fragments_and_passes_clean() -> None:
     from bg_engines.common import score_result
 
