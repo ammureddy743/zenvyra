@@ -4,9 +4,9 @@ import numpy as np
 from PIL import Image
 
 from .. import models
-from ..common import (analyze, apply_consensus, available_ram_gb, decontaminate, defringe_light_bg,
-                      keep_main_subject, refine_with_matting, remove_foreign_fringe, remove_specks,
-                      resize_f32, restore_thick_regions, safe_step)
+from ..common import (analyze, apply_consensus, available_ram_gb, clean_hair_wall_pockets,
+                      decontaminate, defringe_light_bg, keep_main_subject, refine_with_matting,
+                      remove_foreign_fringe, remove_specks, resize_f32, restore_thick_regions, safe_step)
 from .base import Engine, EngineOutput
 
 
@@ -49,7 +49,8 @@ class PortraitEngine(Engine):
         alpha = restore_thick_regions(alpha, thick_safe, log)
         alpha = safe_step("remove_specks", alpha, lambda a: remove_specks(a, 0.02), 0.10, log)
         alpha = safe_step("keep_main_subject", alpha, lambda a: keep_main_subject(a, rgb, 0.05, log), 0.35, log)
-        rgb, alpha = defringe_light_bg(rgb, alpha, stats, log)   # skips itself when not needed
+        alpha = clean_hair_wall_pockets(rgb, alpha, log)
+        rgb, alpha = defringe_light_bg(rgb, alpha, stats, log, union_mask=mask)   # skips itself when not needed
         alpha = safe_step("remove_foreign_fringe", alpha, lambda a: remove_foreign_fringe(rgb, a, thick_safe, log), 0.05, log)
         alpha = np.where(alpha < np.float32(0.02), np.float32(0.0), alpha).astype(np.float32)
         rgb = decontaminate(rgb, alpha)

@@ -48,7 +48,8 @@ class BgJob:
         elapsed = max(0.0, now - (self.started_at or now))
         estimate, measured = estimate_seconds(self.tier, self.width * self.height)
         eta = max(0, round(estimate - elapsed)) if self.status in {"queued", "running", "refining"} else 0
-        return {
+        res = self.result or self.preview
+        data = {
             "id": self.id,
             "status": self.status,
             "stage": self.stage,
@@ -61,6 +62,9 @@ class BgJob:
             "error": self.error,
             "estimate_measured": measured,
         }
+        if res is not None and res.debug_path:
+            data["debug_path"] = res.debug_path
+        return data
 
 
 class BgJobQueueFull(RuntimeError):

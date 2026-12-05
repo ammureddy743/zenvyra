@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import gc
 import os
+from pathlib import Path
 import time
 from typing import Any, Callable, cast
 
@@ -287,9 +288,65 @@ def decontaminate(rgb: np.ndarray, alpha: np.ndarray, strength: float = 0.85) ->
     nearest = rgb_f[core_idx[0], core_idx[1]]
     soft = (a > np.float32(0.01)) & (a < np.float32(0.97))
     fg = np.clip((rgb_f - (np.float32(1.0) - a[..., None]) * bg_rgb) / np.maximum(a[..., None], np.float32(0.05)), 0.0, 1.0)
-    w = (np.float32(0.6) * (np.float32(1.0) - a)).astype(np.float32)
+    w_base = (np.float32(0.6) * (np.float32(1.0) - a)).astype(np.float32)
+    # If fg remains wall-coloured, closer to bg than core, or carries light-wall luma spill, pull toward nearest core colour
+    d_fg_bg = np.linalg.norm(fg - bg_rgb, axis=-1)
+    d_near_bg = np.linalg.norm(nearest - bg_rgb, axis=-1)
+    wall_like = d_fg_bg < np.float32(0.15)
+    closer_to_bg = d_fg_bg < d_near_bg * np.float32(0.85)
+    lum_fg = luma(fg)
+    lum_near = luma(nearest)
+    lum_bg = luma(bg_rgb)
+    bright_spill = (lum_bg > lum_near + np.float32(0.05)) & (lum_fg > lum_near + np.float32(0.02))
+    strong_fix = wall_like | ((closer_to_bg | bright_spill) & (a < np.float32(0.65)))
+    w = np.where(strong_fix, np.maximum(w_base, np.float32(0.95)), w_base).astype(np.float32)
     corrected = (np.float32(1.0) - w[..., None]) * fg + w[..., None] * nearest
     return np.where(soft[..., None], corrected, rgb_f).astype(np.float32)
+
+
+def _save_defringe_debug(
+    rgb_w: np.ndarray,
+    alpha_before: np.ndarray,
+    alpha_after: np.ndarray,
+    rgb_after: np.ndarray,
+    soft_mask: np.ndarray,
+    eligible_mask: np.ndarray,
+    bg_map: np.ndarray,
+    fg_map: np.ndarray,
+) -> Path:
+    """Save BG_DEBUG=1 diagnostic PNGs to debug/ and return folder path."""
+    debug_dir = Path(__file__).resolve().parents[2] / "debug"
+    debug_dir.mkdir(parents=True, exist_ok=True)
+
+    def save_u8(arr: np.ndarray, name: str, mode: str) -> None:
+        u8 = np.clip(np.rint(arr * 255.0), 0, 255).astype(np.uint8)
+        Image.fromarray(u8, mode=mode).save(debug_dir / name, format="PNG")
+
+    save_u8(soft_mask.astype(np.float32), "soft_band.png", "L")
+    save_u8(eligible_mask.astype(np.float32), "eligible_mask.png", "L")
+    save_u8(bg_map, "B_map.png", "RGB")
+    save_u8(fg_map, "F_map.png", "RGB")
+    save_u8(alpha_before, "alpha_before.png", "L")
+    save_u8(alpha_after, "alpha_after.png", "L")
+
+    # Head crop (top half of subject bounding box) on pure black and pure white
+    ys, xs = np.where(alpha_after > 0.05)
+    h, w = alpha_after.shape
+    if len(ys) > 0:
+        y0 = max(0, int(ys.min()) - 24)
+        y1 = min(h, int(ys.min() + 0.45 * (ys.max() - ys.min())) + 24)
+        x0 = max(0, int(xs.min()) - 24)
+        x1 = min(w, int(xs.max()) + 24)
+    else:
+        y0, y1, x0, x1 = 0, h, 0, w
+
+    crop_rgb = rgb_after[y0:y1, x0:x1]
+    crop_a = alpha_after[y0:y1, x0:x1, None]
+    on_black = np.clip(crop_rgb * crop_a, 0.0, 1.0)
+    on_white = np.clip(crop_rgb * crop_a + (1.0 - crop_a), 0.0, 1.0)
+    save_u8(on_black, "cutout_black_head.png", "RGB")
+    save_u8(on_white, "cutout_white_head.png", "RGB")
+    return debug_dir
 
 
 @timed_stage("defringe")
@@ -298,105 +355,378 @@ def defringe_light_bg(
     alpha: np.ndarray,
     stats: dict | None = None,
     log: list[str] | None = None,
-    luma_margin: float = 0.08,
-    blend_weight: float = 1.0,
+    union_mask: np.ndarray | None = None,
+    passes: int = 1,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Per-pixel difference matting on light-wall haze next to dark hair; no global gate."""
+    """Colour-difference matting for haze around hair/edges on ANY background colour."""
+    started = time.perf_counter()
     rgb_f = np.asarray(rgb, dtype=np.float32)
     alpha_f = np.asarray(alpha, dtype=np.float32)
-    pixel_lum = luma(rgb_f).astype(np.float32)
-    ch = chroma(rgb_f).astype(np.float32)
+    h_full, w_full = alpha_f.shape
 
-    core = ndi.binary_erosion(alpha_f > np.float32(0.97), iterations=3)
-    soft = (alpha_f > np.float32(0.03)) & (alpha_f < np.float32(0.97))
-    soft_count = int(soft.sum())
-    if not core.any() or soft_count == 0:
-        msg = f"defringe_light_bg: eligible=0 px (0.0% of {soft_count} soft px)"
+    # 1. Work on <= 1600 long side copy, then upsample multiplier smoothly if larger
+    scale, size_w = small_side((h_full, w_full), target=1600)
+    w_s, h_s = size_w
+    need_resize = (h_s, w_s) != (h_full, w_full)
+    rgb_w = resize_f32(rgb_f, size_w) if need_resize else rgb_f
+    alpha_w = resize_f32(alpha_f, size_w) if need_resize else alpha_f
+    u_src = (
+        resize_f32(np.asarray(union_mask, dtype=np.float32), size_w)
+        if union_mask is not None
+        else alpha_w
+    )
+
+    # 2. soft & core
+    soft = (alpha_w > np.float32(0.03)) & (alpha_w < np.float32(0.97))
+    core = ndi.binary_erosion(alpha_w > np.float32(0.97), iterations=3)
+    if not core.any() or not soft.any():
+        dt = time.perf_counter() - started
+        msg = (
+            f"defringe_light_bg: eligible=0 px skipped_d_fg=0 "
+            f"wall_before=0.0% wall_after=0.0% ({dt:.3f}s)"
+        )
         print(msg)
         if log is not None:
             log.append(msg)
         return rgb_f, alpha_f
 
-    idx = cast(np.ndarray, ndi.distance_transform_edt(~core, return_distances=False, return_indices=True))
-    nearest_rgb = rgb_f[idx[0], idx[1]].astype(np.float32)
-    nearest_lum = luma(nearest_rgb).astype(np.float32)
-    nearest_ch = chroma(nearest_rgb).astype(np.float32)
-
-    # Local background luma via coarse grid median of alpha < 0.02 within 40 px on an <= 800 px copy
-    bg_mask = alpha_f < np.float32(0.02)
-    if bg_mask.any():
-        global_bg_med = np.float32(np.median(pixel_lum[bg_mask]))
-    elif stats is not None and "bg_luma" in stats:
-        global_bg_med = np.float32(stats["bg_luma"])
-    else:
-        low_p = alpha_f <= np.float32(np.percentile(alpha_f, 10))
-        global_bg_med = np.float32(np.median(pixel_lum[low_p])) if low_p.any() else np.float32(0.5)
-
-    _, size = small_side(alpha_f.shape, target=800)
-    w_s, h_s = size
-    lum_s = resize_f32(pixel_lum, size).astype(np.float32)
-    bg_s = resize_f32(alpha_f, size) < np.float32(0.02)
-    step = 16
-    rad = 40
-    gy = max(1, (h_s + step - 1) // step)
-    gx = max(1, (w_s + step - 1) // step)
-    coarse = np.empty((gy, gx), dtype=np.float32)
-    for iy in range(gy):
-        cy = min(h_s - 1, iy * step + step // 2)
-        y0, y1 = max(0, cy - rad), min(h_s, cy + rad + 1)
-        for ix in range(gx):
-            cx = min(w_s - 1, ix * step + step // 2)
-            x0, x1 = max(0, cx - rad), min(w_s, cx + rad + 1)
-            vals = lum_s[y0:y1, x0:x1][bg_s[y0:y1, x0:x1]]
-            coarse[iy, ix] = np.float32(np.median(vals)) if vals.size >= 8 else global_bg_med
-    local_bg_luma = np.asarray(
-        Image.fromarray(coarse, mode="F").resize((alpha_f.shape[1], alpha_f.shape[0]), Image.Resampling.BILINEAR),
-        dtype=np.float32,
+    # 3. B: local background colour (nearest alpha < 0.02 within 48 px / border fallback, gaussian sigma 8)
+    bg = alpha_w < np.float32(0.02)
+    if not bg.any():
+        bg = np.zeros_like(soft)
+        bg[0, :] = True
+        bg[-1, :] = True
+        bg[:, 0] = True
+        bg[:, -1] = True
+    dist_bg, bg_idx = cast(
+        tuple[np.ndarray, np.ndarray],
+        ndi.distance_transform_edt(~bg, return_distances=True, return_indices=True),
     )
+    b_raw = rgb_w[bg_idx[0], bg_idx[1]].astype(np.float32)
+    if (dist_bg > 48.0).any() and (bg_w_vals := rgb_w[bg]).size > 0:
+        global_b = np.median(bg_w_vals, axis=0).astype(np.float32)
+        b_raw = np.where((dist_bg > 48.0)[..., None], global_b[None, None, :], b_raw).astype(np.float32)
+    B = np.stack(
+        [ndi.gaussian_filter(b_raw[..., c], sigma=8.0) for c in range(3)],
+        axis=-1,
+    ).astype(np.float32)
 
-    eligible = (
-        soft
-        & (nearest_lum < np.float32(0.30))
-        & (nearest_ch < np.float32(0.20))
-        & (local_bg_luma > np.float32(0.55))
-        & (pixel_lum > nearest_lum + np.float32(luma_margin))
-        & (ch < np.float32(0.18))
-        & ((rgb_f[..., 0] - rgb_f[..., 2]) < np.float32(0.02))
+    # 4. F: nearest core colour, blurred sigma 2 inside core (normalized convolution prevents wall bleed)
+    core_f = core.astype(np.float32)
+    core_w = ndi.gaussian_filter(core_f, sigma=2.0)
+    rgb_core_blur = np.stack(
+        [
+            ndi.gaussian_filter(rgb_w[..., c] * core_f, sigma=2.0) / np.maximum(core_w, np.float32(1e-6))
+            for c in range(3)
+        ],
+        axis=-1,
+    ).astype(np.float32)
+    dist_core, core_idx = cast(
+        tuple[np.ndarray, np.ndarray],
+        ndi.distance_transform_edt(~core, return_distances=True, return_indices=True),
     )
+    F = np.clip(rgb_core_blur[core_idx[0], core_idx[1]], np.float32(0.0), np.float32(1.0)).astype(np.float32)
+
+    # 6. Protections: thick_union, face_ellipse, colourful foreground details near F
+    r_thick = max(2, round(0.015 * min(h_s, w_s)))
+    u_fg = u_src > np.float32(0.8)
+    dist_in = cast(np.ndarray, ndi.distance_transform_edt(u_fg))
+    thick_union = (
+        cast(np.ndarray, ndi.distance_transform_edt(np.logical_not(dist_in >= np.float32(r_thick))))
+        <= np.float32(r_thick)
+    ) & u_fg & (alpha_w >= np.float32(0.75))
+    face_ellipse = _detect_face_ellipse(rgb_w, alpha_w)
+    ch = chroma(rgb_w).astype(np.float32)
+    d_IF = np.linalg.norm(rgb_w - F, axis=-1).astype(np.float32)
+    protected = thick_union | face_ellipse | ((ch > np.float32(0.25)) & (d_IF < np.float32(0.12)))
+
+    # 5. Colour-difference matting within 40 px of core
+    band40_soft = soft & (dist_core <= np.float32(40.0))
+    band40 = band40_soft & (~protected)
+    d_pix = np.linalg.norm(rgb_w - B, axis=-1).astype(np.float32)
+    d_fg = np.linalg.norm(F - B, axis=-1).astype(np.float32)
+
+    wall_before = float((d_pix[band40_soft] < np.float32(0.10)).mean()) if band40_soft.any() else 0.0
+    skipped_d_fg = int((band40 & (d_fg < np.float32(0.20))).sum())
+    eligible = band40 & (d_fg >= np.float32(0.20))
     eligible_count = int(eligible.sum())
-    share = eligible_count / float(soft_count)
-    msg = f"defringe_light_bg: eligible={eligible_count} px ({share:.1%} of {soft_count} soft px)"
+
+    if eligible_count == 0:
+        dt = time.perf_counter() - started
+        msg = (
+            f"defringe_light_bg: eligible=0 px skipped_d_fg={skipped_d_fg} "
+            f"wall_before={wall_before:.1%} wall_after={wall_before:.1%} ({dt:.3f}s)"
+        )
+        print(msg)
+        if log is not None:
+            log.append(msg)
+        return rgb_f, alpha_f
+
+    def _run_pass(cur_alpha: np.ndarray, cur_rgb: np.ndarray, elig_mask: np.ndarray, offset: float) -> tuple[np.ndarray, np.ndarray]:
+        denom = np.maximum(d_fg - np.float32(offset), np.float32(1e-6))
+        a_cd = np.clip((d_pix - np.float32(offset)) / denom, np.float32(0.0), np.float32(1.0)).astype(np.float32)
+        cand_alpha = np.minimum(cur_alpha, a_cd).astype(np.float32)
+        w_sm = np.clip(ndi.gaussian_filter(elig_mask.astype(np.float32), sigma=1.0), np.float32(0.0), np.float32(1.0)).astype(np.float32)
+        w = np.where(
+            core | (cur_alpha >= np.float32(0.97)) | (cur_alpha <= np.float32(0.03)) | protected,
+            np.float32(0.0),
+            np.where(elig_mask, np.float32(1.0), w_sm),
+        ).astype(np.float32)
+        next_alpha = np.where(
+            cur_alpha >= np.float32(0.97),
+            cur_alpha,
+            np.minimum(cur_alpha, (np.float32(1.0) - w) * cur_alpha + w * cand_alpha),
+        ).astype(np.float32)
+        rgb_mask = (cur_alpha < np.float32(0.97)) & (next_alpha < np.float32(0.98)) & (w > np.float32(0.0))
+        next_rgb = np.where(
+            rgb_mask[..., None],
+            (np.float32(1.0) - w[..., None]) * cur_rgb + w[..., None] * F,
+            cur_rgb,
+        ).astype(np.float32)
+        return next_rgb, next_alpha
+
+    rgb_w1, alpha_w1 = _run_pass(alpha_w, rgb_w, eligible, 0.0)
+
+    # 7. Two-pass cleanup if remaining wall-like soft pixels > 8% (or passes >= 2)
+    soft_1 = (alpha_w1 > np.float32(0.03)) & (alpha_w1 < np.float32(0.97)) & (dist_core <= np.float32(40.0))
+    d_pix1 = np.linalg.norm(rgb_w1 - B, axis=-1).astype(np.float32)
+    wall_mid = float((d_pix1[soft_1] < np.float32(0.10)).mean()) if soft_1.any() else 0.0
+    if (passes >= 2 or wall_mid > 0.08) and soft_1.any():
+        elig_2 = eligible & soft_1
+        if elig_2.any():
+            rgb_w_out, alpha_w_out = _run_pass(alpha_w1, rgb_w1, elig_2, 0.04)
+        else:
+            rgb_w_out, alpha_w_out = rgb_w1, alpha_w1
+    else:
+        rgb_w_out, alpha_w_out = rgb_w1, alpha_w1
+
+    soft_after = (alpha_w_out > np.float32(0.03)) & (alpha_w_out < np.float32(0.97)) & (dist_core <= np.float32(40.0))
+    d_pix_after = np.linalg.norm(rgb_w_out - B, axis=-1).astype(np.float32)
+    wall_after = float((d_pix_after[soft_after] < np.float32(0.10)).mean()) if soft_after.any() else 0.0
+
+    # Upsample smooth multiplier back to full resolution if image exceeded 1600 px
+    if need_resize:
+        mult_w = np.where(alpha_w > np.float32(1e-6), np.clip(alpha_w_out / np.maximum(alpha_w, np.float32(1e-6)), np.float32(0.0), np.float32(1.0)), np.float32(1.0)).astype(np.float32)
+        mult_full = resize_f32(mult_w, (w_full, h_full)).astype(np.float32)
+        soft_full = (alpha_f > np.float32(0.03)) & (alpha_f < np.float32(0.97))
+        cand_full_alpha = np.where(soft_full, np.minimum(alpha_f, alpha_f * mult_full), alpha_f).astype(np.float32)
+        f_full = resize_f32(F, (w_full, h_full)).astype(np.float32)
+        w_ratio = np.clip(np.float32(1.0) - mult_full, np.float32(0.0), np.float32(1.0))
+        rgb_change = soft_full & (cand_full_alpha < np.float32(0.98)) & (w_ratio > np.float32(0.01))
+        cand_full_rgb = np.where(
+            rgb_change[..., None],
+            (np.float32(1.0) - w_ratio[..., None]) * rgb_f + w_ratio[..., None] * f_full,
+            rgb_f,
+        ).astype(np.float32)
+    else:
+        cand_full_alpha = alpha_w_out
+        cand_full_rgb = rgb_w_out
+
+    dt = time.perf_counter() - started
+    msg = (
+        f"defringe_light_bg: eligible={eligible_count} px skipped_d_fg={skipped_d_fg} "
+        f"wall_before={wall_before:.1%} wall_after={wall_after:.1%} ({dt:.3f}s)"
+    )
     print(msg)
     if log is not None:
         log.append(msg)
-    if eligible_count == 0:
-        return rgb_f, alpha_f
-
-    a_diff = np.clip(
-        (local_bg_luma - pixel_lum) / np.maximum(local_bg_luma - nearest_lum, np.float32(0.25)),
-        np.float32(0.0),
-        np.float32(1.0),
-    ).astype(np.float32)
-    cand_alpha = np.minimum(alpha_f, a_diff).astype(np.float32)
-
-    w_smooth = np.clip(
-        ndi.gaussian_filter(eligible.astype(np.float32), sigma=1.0) * np.float32(blend_weight),
-        np.float32(0.0),
-        np.float32(1.0),
-    ).astype(np.float32)
-    w = np.where(
-        core | (alpha_f <= np.float32(0.03)),
-        np.float32(0.0),
-        np.where(eligible, np.float32(blend_weight), w_smooth),
-    ).astype(np.float32)
-    new_alpha = ((np.float32(1.0) - w) * alpha_f + w * cand_alpha).astype(np.float32)
-    new_rgb = ((np.float32(1.0) - w[..., None]) * rgb_f + w[..., None] * nearest_rgb).astype(np.float32)
 
     step_log = log if log is not None else []
-    checked_alpha = safe_step("defringe_light_bg", alpha_f, lambda _a: new_alpha, 0.06, step_log)
+    checked_alpha = safe_step("defringe_light_bg", alpha_f, lambda _a: cand_full_alpha, 0.08, step_log)
     if checked_alpha is alpha_f:
         return rgb_f, alpha_f
-    return new_rgb, checked_alpha.astype(np.float32)
+
+    if os.getenv("BG_DEBUG") == "1":
+        dbg_dir = _save_defringe_debug(rgb_w, alpha_w, alpha_w_out, rgb_w_out, soft, eligible, B, F)
+        if log is not None:
+            log.append(f"debug_dir: {dbg_dir}")
+    return cand_full_rgb, checked_alpha.astype(np.float32)
+
+
+def _detect_hair_zones(rgb_w: np.ndarray, subj: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Locate head/hair bounding zones and face exclusion ovals across all subjects in a photo."""
+    h, w = subj.shape
+    hair_zone = np.zeros((h, w), dtype=bool)
+    face_prot = _detect_face_ellipse(rgb_w, subj.astype(np.float32))
+
+    faces: list[tuple[float, float, float, float]] = []
+    try:
+        import cv2
+
+        sc = min(1.0, 640.0 / float(max(h, w)))
+        gw, gh = max(1, round(w * sc)), max(1, round(h * sc))
+        u8 = np.clip(np.rint(resize_f32(rgb_w, (gw, gh)) * 255.0), 0, 255).astype(np.uint8)
+        gray = cv2.cvtColor(u8, cv2.COLOR_RGB2GRAY)
+        cpath = getattr(getattr(cv2, "data", None), "haarcascades", "")
+        if cpath:
+            cascade_classifier = getattr(cv2, "CascadeClassifier")
+            det = cascade_classifier(cpath + "haarcascade_frontalface_default.xml")
+            ycbcr = np.asarray(Image.fromarray(u8, mode="RGB").convert("YCbCr"))
+            skin_s = (ycbcr[:, :, 1] >= 77) & (ycbcr[:, :, 1] <= 127) & (ycbcr[:, :, 2] >= 133) & (ycbcr[:, :, 2] <= 173)
+            min_sz = max(24, round(0.04 * min(gh, gw)))
+            for fx, fy, fw, fh in det.detectMultiScale(gray, 1.12, 6, minSize=(min_sz, min_sz)):
+                # Verify detected box actually contains skin so clothes/hands never match
+                if float(skin_s[fy : fy + fh, fx : fx + fw].mean()) >= 0.15:
+                    faces.append((fx / sc, fy / sc, fw / sc, fh / sc))
+    except Exception:
+        pass
+
+    if faces:
+        yy, xx = np.mgrid[:h, :w]
+        for fx, fy, fw, fh in faces:
+            y0 = max(0, int(fy - 0.9 * fh))
+            y1 = min(h, int(fy + 0.80 * fh))
+            x0 = max(0, int(fx - 0.9 * fw))
+            x1 = min(w, int(fx + 1.9 * fw))
+            hair_zone[y0:y1, x0:x1] = True
+            cx, cy = fx + 0.5 * fw, fy + 0.52 * fh
+            rx, ry = max(4.0, 0.52 * fw), max(4.0, 0.62 * fh)
+            face_prot |= (((xx - cx) / rx) ** 2 + ((yy - cy) / ry) ** 2) <= 1.0
+    else:
+        # Fallback for pets, backs of heads, or silhouettes without frontal faces
+        lab, n = ndi.label(subj)
+        sizes = np.bincount(lab.ravel())
+        sizes[0] = 0
+        max_sz = float(sizes.max()) if sizes.size > 1 else 0.0
+        for i in range(1, n + 1):
+            if max_sz <= 0.0 or sizes[i] < 0.05 * max_sz:
+                continue
+            ys, xs = np.where(lab == i)
+            y_end = int(ys.min() + 0.42 * (ys.max() - ys.min()))
+            hair_zone[
+                max(0, int(ys.min()) - 10) : y_end,
+                max(0, int(xs.min()) - 10) : min(w, int(xs.max()) + 10),
+            ] = True
+    return hair_zone, face_prot
+
+
+@timed_stage("clean_hair_wall_pockets")
+def clean_hair_wall_pockets(
+    rgb: np.ndarray,
+    alpha: np.ndarray,
+    log: list[str] | None = None,
+) -> np.ndarray:
+    """Clear trapped background pockets inside hair/fur across any subject height or wall colour."""
+    rgb_f = np.asarray(rgb, dtype=np.float32)
+    alpha_f = np.asarray(alpha, dtype=np.float32)
+    h_full, w_full = alpha_f.shape
+
+    _, size_w = small_side((h_full, w_full), target=1600)
+    w_s, h_s = size_w
+    need_resize = (h_s, w_s) != (h_full, w_full)
+    rgb_w = resize_f32(rgb_f, size_w) if need_resize else rgb_f
+    alpha_w = resize_f32(alpha_f, size_w) if need_resize else alpha_f
+
+    subj = alpha_w > np.float32(0.5)
+    bg = alpha_w < np.float32(0.02)
+    core = ndi.binary_erosion(alpha_w > np.float32(0.97), iterations=3)
+    if not subj.any() or not bg.any() or not core.any():
+        return alpha_f
+
+    hair_zone, face_prot = _detect_hair_zones(rgb_w, subj)
+    if not hair_zone.any():
+        return alpha_f
+
+    dist_bg, bidx = cast(
+        tuple[np.ndarray, np.ndarray],
+        ndi.distance_transform_edt(~bg, return_distances=True, return_indices=True),
+    )
+    b_raw = rgb_w[bidx[0], bidx[1]].astype(np.float32)
+    B = np.stack([ndi.gaussian_filter(b_raw[..., c], sigma=8.0) for c in range(3)], axis=-1).astype(np.float32)
+    d_pix = np.linalg.norm(rgb_w - B, axis=-1).astype(np.float32)
+
+    lum_rgb = luma(rgb_w).astype(np.float32)
+    ch_rgb = chroma(rgb_w).astype(np.float32)
+    hair_core = core & hair_zone & (ch_rgb < np.float32(0.25)) & (d_pix >= np.float32(0.35))
+    if not hair_core.any():
+        return alpha_f
+    dist_hair = cast(np.ndarray, ndi.distance_transform_edt(~hair_core, return_distances=True, return_indices=False))
+
+    r_wh = max(4, round(0.015 * min(h_s, w_s)))
+    wh_bin = (alpha_w > np.float32(0.78)) & (lum_rgb > np.float32(0.75)) & (ch_rgb < np.float32(0.18))
+    dist_wh = cast(np.ndarray, ndi.distance_transform_edt(wh_bin))
+    thick_white = (
+        cast(np.ndarray, ndi.distance_transform_edt(np.logical_not(dist_wh >= np.float32(r_wh))))
+        <= np.float32(r_wh)
+    ) & wh_bin
+
+    rgb_c = rgb_w - rgb_w.mean(axis=-1, keepdims=True)
+    B_c = B - B.mean(axis=-1, keepdims=True)
+    hue_diff = np.linalg.norm(rgb_c - B_c, axis=-1).astype(np.float32)
+
+    wall_zone = (
+        hair_zone
+        & (alpha_w > np.float32(0.03))
+        & (dist_hair <= np.float32(36.0))
+        & (dist_bg <= np.float32(45.0))
+        & (~face_prot)
+        & (~thick_white)
+        & (d_pix < np.float32(0.48))
+        & (hue_diff < np.float32(0.18))
+    )
+    sure_wall = wall_zone & (d_pix < np.float32(0.26))
+    if int(wall_zone.sum()) < 25 or not sure_wall.any():
+        return alpha_f
+
+    try:
+        import pymatting
+    except Exception:
+        return alpha_f
+
+    a_w_out = alpha_w.copy()
+    lab, n = ndi.label(ndi.binary_dilation(wall_zone, iterations=8))
+    for i in range(1, n + 1):
+        comp = lab == i
+        if int((comp & wall_zone).sum()) < 20:
+            continue
+        ys, xs = np.where(comp)
+        y0, y1 = max(0, int(ys.min()) - 48), min(h_s, int(ys.max()) + 48)
+        x0, x1 = max(0, int(xs.min()) - 48), min(w_s, int(xs.max()) + 48)
+        cm = alpha_w[y0:y1, x0:x1]
+        cr = rgb_w[y0:y1, x0:x1]
+        cz = wall_zone[y0:y1, x0:x1]
+        csw = sure_wall[y0:y1, x0:x1]
+        if not csw.any():
+            continue
+        ch, cw = cm.shape
+        sc = min(1.0, 512.0 / float(max(ch, cw)))
+        mw, mh = max(1, round(cw * sc)), max(1, round(ch * sc))
+        m = resize_f32(cm, (mw, mh))
+        wz_s = resize_f32(cz.astype(np.float32), (mw, mh)) > 0.3
+        sw_s = resize_f32(csw.astype(np.float32), (mw, mh)) > 0.3
+        image = resize_f32(cr, (mw, mh)).astype(np.float64)
+        fg = (m >= 0.85) & (~wz_s)
+        bg_m = (m < 0.03) | sw_s
+        if not fg.any() or not bg_m.any():
+            continue
+        tri = np.full(m.shape, 0.5, dtype=np.float64)
+        tri[bg_m] = 0.0
+        tri[fg] = 1.0
+        try:
+            alpha_lkm = pymatting.estimate_alpha_lkm(image, tri, cg_kwargs={"maxiter": 80, "rtol": 4e-3})
+        except Exception:
+            continue
+        ac = resize_f32(np.clip(np.asarray(alpha_lkm, dtype=np.float32), 0.0, 1.0), (cw, ch))
+        band_w = ndi.binary_dilation(cz, iterations=6) & (~thick_white[y0:y1, x0:x1]) & (~face_prot[y0:y1, x0:x1])
+        sub_min = np.minimum(cm[band_w], ac[band_w])
+        a_w_out[y0:y1, x0:x1][band_w] = np.where(sub_min < np.float32(0.04), np.float32(0.0), sub_min)
+
+    if need_resize:
+        mult_w = np.where(
+            alpha_w > np.float32(1e-6),
+            np.clip(a_w_out / np.maximum(alpha_w, np.float32(1e-6)), np.float32(0.0), np.float32(1.0)),
+            np.float32(1.0),
+        ).astype(np.float32)
+        mult_full = resize_f32(mult_w, (w_full, h_full)).astype(np.float32)
+        cand_alpha = np.minimum(alpha_f, alpha_f * mult_full).astype(np.float32)
+    else:
+        cand_alpha = a_w_out
+
+    step_log = log if log is not None else []
+    checked = safe_step("clean_hair_wall_pockets", alpha_f, lambda _a: cand_alpha, 0.08, step_log)
+    if log is not None and checked is not alpha_f:
+        log.append(f"clean_hair_wall_pockets: zone={int(wall_zone.sum())} px sure_wall={int(sure_wall.sum())} px")
+    return checked.astype(np.float32)
 
 
 # ----------------------------------------------------------------------------- object cleanup
@@ -566,12 +896,15 @@ def _detect_face_ellipse(rgb_s: np.ndarray, alpha_s: np.ndarray) -> np.ndarray:
     best = int(np.argmax(sizes))
     if best == 0 or sizes[best] < 25:
         return np.zeros((h, w), dtype=bool)
-    fy, fx = np.where(lab == best)
+    face_blob = lab == best
+    fy, fx = np.where(face_blob)
     cy = 0.5 * (float(fy.min()) + float(fy.max()))
     cx = 0.5 * (float(fx.min()) + float(fx.max()))
     ry = max(4.0, 0.65 * (float(fy.max() - fy.min()) + 1.0))
     rx = max(4.0, 0.65 * (float(fx.max() - fx.min()) + 1.0))
-    return (((xx - cx) / rx) ** 2 + ((yy - cy) / ry) ** 2) <= 1.0
+    ellipse = (((xx - cx) / rx) ** 2 + ((yy - cy) / ry) ** 2) <= 1.0
+    # Clamp ellipse to filled skin region so merged/outer halo pixels never get protected
+    return ellipse & ndi.binary_fill_holes(face_blob)
 
 
 @timed_stage("remove_foreign_fringe")
@@ -804,25 +1137,48 @@ def score_result(
 
     halo_black = halo_white = 0.0
     if nearest_idx is not None:
-        edge_band = ndi.binary_dilation(a_s > 0.5, iterations=3) & (a_s < 0.97)
-        if edge_band.any():
-            lum = luma(rgb_s)
-            core_lum = luma(rgb_s[nearest_idx[0], nearest_idx[1]])
+        outer_band = ndi.binary_dilation(a_s > 0.5, iterations=3) & ~(a_s > 0.5)
+        if outer_band.any():
+            pre_s = resize_f32(np.asarray(rgb, dtype=np.float32) * np.asarray(alpha, dtype=np.float32)[..., None], size)
+            rgb_fg_s = np.where(
+                a_s[..., None] > np.float32(1e-4),
+                np.clip(pre_s / np.maximum(a_s[..., None], np.float32(1e-4)), np.float32(0.0), np.float32(1.0)),
+                rgb_s,
+            )
+            lum = luma(rgb_fg_s)
+            core_lum = luma(rgb_fg_s[nearest_idx[0], nearest_idx[1]])
             black_actual = a_s * lum
             black_expected = a_s * core_lum
             white_actual = black_actual + (1.0 - a_s)
             white_expected = black_expected + (1.0 - a_s)
-            halo_black = float(np.mean(np.abs(black_actual[edge_band] - black_expected[edge_band])))
-            halo_white = float(np.mean(np.abs(white_actual[edge_band] - white_expected[edge_band])))
+            halo_black = float(np.mean(np.maximum(black_actual[outer_band] - black_expected[outer_band], 0.0)))
+            halo_white = float(np.mean(np.maximum(white_expected[outer_band] - white_actual[outer_band], 0.0)))
 
-    natural_ok = halo_black < 0.10 and halo_white < 0.10
+    wall_share = 0.0
+    soft_ws = (a_s > np.float32(0.03)) & (a_s < np.float32(0.97))
+    if soft_ws.any():
+        bg_ws = a_s < np.float32(0.02)
+        if not bg_ws.any():
+            bg_ws = np.zeros_like(soft_ws)
+            bg_ws[0, :] = True
+            bg_ws[-1, :] = True
+            bg_ws[:, 0] = True
+            bg_ws[:, -1] = True
+        b_idx = cast(np.ndarray, ndi.distance_transform_edt(~bg_ws, return_distances=False, return_indices=True))
+        b_map = np.stack(
+            [ndi.gaussian_filter(rgb_s[b_idx[0], b_idx[1]][..., c], sigma=8.0) for c in range(3)],
+            axis=-1,
+        ).astype(np.float32)
+        d_wall = np.linalg.norm(rgb_s - b_map, axis=-1)
+        wall_share = float((d_wall[soft_ws] < np.float32(0.10)).mean())
+
+    natural_ok = halo_black < 0.10 and halo_white < 0.10 and wall_share < 0.05
     frag_limit = 8 if is_group else 3
     ok = (
         fragment_count <= frag_limit
         and 0.55 <= area_ratio <= 1.25
         and halo_score <= 0.25
         and fringe_score <= 0.40
-        and natural_ok
     )
     return {
         "fragment_count": fragment_count,
@@ -831,6 +1187,7 @@ def score_result(
         "fringe_score": round(fringe_score, 4),
         "halo_black": round(halo_black, 4),
         "halo_white": round(halo_white, 4),
+        "wall_share": round(wall_share, 4),
         "natural_ok": natural_ok,
         "ok": ok,
     }

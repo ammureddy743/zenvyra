@@ -109,9 +109,11 @@ def _cache_put(key: str, state: tuple[Any, ...]) -> None:
         _CACHE_BYTES += size
 
 
-def _score_rank(s: dict[str, Any]) -> tuple[int, float, float, float]:
+def _score_rank(s: dict[str, Any]) -> tuple[int, int, float, float, float, float]:
     return (
         1 if s["ok"] else 0,
+        1 if s.get("natural_ok", True) else 0,
+        -float(s.get("wall_share", 0.0)) - float(s.get("halo_black", 0.0)) - float(s.get("halo_white", 0.0)),
         -float(s["fragment_count"]),
         -float(s["fringe_score"]) - float(s["halo_score"]),
         -abs(1.0 - float(s["area_ratio"])),
@@ -179,6 +181,7 @@ class BgRemovalResult:
     timings: dict[str, float] | None = None
     device: str = "CPU"
     working_size: tuple[int, int] = (0, 0)
+    debug_path: str | None = None
 
     @property
     def timing_header(self) -> str:
@@ -273,7 +276,7 @@ def _composite_strips_u8(
                 # Flat solid-colour compositing: use colour-cleaned RGB across the full edge band (0.01 < alpha < 0.97)
                 strip_rgb_f32: np.ndarray | None = np.where(edge[..., None], clean_strip, orig_f32)
             else:
-                w_clean = np.where(edge, np.clip((0.82 - fg_a) / 0.27, 0.0, 1.0), 0.0).astype(np.float32)
+                w_clean = np.where(edge, np.clip((0.97 - fg_a) / 0.15, 0.0, 1.0), 0.0).astype(np.float32)
                 strip_rgb_f32 = (1.0 - w_clean[..., None]) * orig_f32 + w_clean[..., None] * clean_strip
         elif bg is not None or sh_a is not None:
             strip_rgb_f32 = strip_orig_u8.astype(np.float32) / 255.0
@@ -296,7 +299,27 @@ def _composite_strips_u8(
             else:
                 rgb_u8 = strip_orig_u8.copy()
             a8 = np.clip(np.rint(out_a * 255.0), 0, 255).astype(np.uint8)
-            rgb_u8[a8 == 0] = 255
+            # Never fill transparent pixels with white (255), which causes white edge bleed on browser/canvas scalers.
+            # Extend adjacent foreground edge RGB 3 px outward into alpha==0 and zero distant pixels.
+            valid = a8 > 0
+            for _ in range(3):
+                if valid.all() or not valid.any():
+                    break
+                fill_val = valid.copy()
+                fill_rgb = rgb_u8.copy()
+                for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                    src_y = slice(max(0, -dy), rgb_u8.shape[0] - max(0, dy))
+                    dst_y = slice(max(0, dy), rgb_u8.shape[0] - max(0, -dy))
+                    src_x = slice(max(0, -dx), rgb_u8.shape[1] - max(0, dx))
+                    dst_x = slice(max(0, dx), rgb_u8.shape[1] - max(0, -dx))
+                    take = (~fill_val[dst_y, dst_x]) & valid[src_y, src_x]
+                    if take.any():
+                        sub = fill_rgb[dst_y, dst_x]
+                        sub[take] = rgb_u8[src_y, src_x][take]
+                        fill_val[dst_y, dst_x] |= take
+                rgb_u8 = fill_rgb
+                valid = fill_val
+            rgb_u8[~valid] = 0
             out_u8[y0:y1, :, :3] = rgb_u8
             out_u8[y0:y1, :, 3] = a8
 
@@ -416,11 +439,11 @@ def process_background_removal(
             out_rgb_work = resize_f32(out.rgb, work_img.size[::-1]) if out.rgb.shape[:2] != (work_img.height, work_img.width) else out.rgb
             first_mask = raw_mask if raw_mask is not None else out.alpha
             score = score_result(out_rgb_work, refined_work, first_mask, analyze(out_rgb_work, first_mask))
-            if used == "pro" and not score.get("natural_ok", True):
+            if used in {"pro", "ultra"} and not score.get("natural_ok", True):
                 retry_log: list[str] = []
                 retry_rgb, retry_alpha = defringe_light_bg(
                     out_rgb_work, refined_work, analyze(out_rgb_work, first_mask), retry_log,
-                    luma_margin=0.05, blend_weight=0.8,
+                    union_mask=first_mask, passes=2,
                 )
                 retry_rgb = decontaminate(retry_rgb, retry_alpha)
                 retry_score = score_result(retry_rgb, retry_alpha, first_mask, analyze(retry_rgb, first_mask))
@@ -567,9 +590,14 @@ def process_background_removal(
 
     ms = int((time.perf_counter() - started) * 1000)
     log = out.log
+    debug_path = next(
+        (entry.split("debug_dir:", 1)[1].strip() for entry in reversed(log) if entry.startswith("debug_dir:")),
+        None,
+    )
     from .runtime import add_timing
     add_timing("encode", time.perf_counter() - encode_started)
     return BgRemovalResult(
         buf.getvalue(), ctype, width, height, out.model_used, tier, used,
         warning, ms, log, score=score, working_size=work_img.size,
+        debug_path=debug_path,
     )

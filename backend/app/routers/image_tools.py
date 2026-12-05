@@ -206,6 +206,8 @@ async def remove_background(
     }
     if result.quality_warning:
         extra["X-Quality-Warning"] = result.quality_warning
+    if result.debug_path:
+        extra["X-Debug-Path"] = result.debug_path
     log_heavy_end("remove-background", 200, result.processing_ms)
 
     return Response(

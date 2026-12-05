@@ -141,6 +141,8 @@ async def bg_job_result(
     }
     if result.quality_warning:
         headers["X-Quality-Warning"] = result.quality_warning
+    if result.debug_path:
+        headers["X-Debug-Path"] = result.debug_path
     return Response(result.image_bytes, media_type=result.content_type, headers=headers)
 
 
