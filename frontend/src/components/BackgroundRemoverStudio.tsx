@@ -391,6 +391,7 @@ export function BackgroundRemoverStudio() {
   const suggestSeqRef = useRef(0);
   const maskCacheRef = useRef<{ key: string; url: string } | null>(null);
   const solidCacheRef = useRef<Map<string, string>>(new Map());
+  const processedEdgeSettingsRef = useRef<string | null>(null);
 
   const [file, setFile] = useState<File | null>(null);
   const [originalUrl, setOriginalUrl] = useState<string | null>(null);
@@ -560,6 +561,12 @@ export function BackgroundRemoverStudio() {
       }
 
       setIsProcessing(true);
+      const processedEdgeSettings = JSON.stringify({
+        tier,
+        feather: stageFeatures.edge_sliders ? feather : 0,
+        smooth: stageFeatures.edge_sliders ? smooth : 0,
+        shiftEdge: stageFeatures.edge_sliders ? shiftEdge : 0,
+      });
       setErrorMsg(null);
       setJobProgress({ stage: "Uploading image", progress: 1, elapsed: 0, eta: estimatedSec ?? 0, queuePosition: 0 });
 
@@ -682,6 +689,7 @@ export function BackgroundRemoverStudio() {
             if (previewUrl) URL.revokeObjectURL(previewUrl);
             setErrorMsg(null);
             setResultUrl(url);
+            processedEdgeSettingsRef.current = processedEdgeSettings;
             setHasEditedAlpha(false);
             consumeCredit();
             break;
@@ -733,6 +741,7 @@ export function BackgroundRemoverStudio() {
       setQualityWarning(null);
       setSuggestedNote(null);
       setResultUrl(null);
+      processedEdgeSettingsRef.current = null;
       setHasEditedAlpha(false);
       setProcessingMs(null);
       if (maskCacheRef.current) {
@@ -1163,11 +1172,19 @@ export function BackgroundRemoverStudio() {
     const chosenFmt = overrideFmt ?? (backdropMode === "color" && exportFormat === "png" ? "png_flat" : exportFormat);
     const activeShadow = stageFeatures.drop_shadow && dropShadowEnabled;
     const activeEcommerce = stageFeatures.ecommerce_preset && ecommerceEnabled;
+    const currentEdgeSettings = JSON.stringify({
+      tier,
+      feather: stageFeatures.edge_sliders ? feather : 0,
+      smooth: stageFeatures.edge_sliders ? smooth : 0,
+      shiftEdge: stageFeatures.edge_sliders ? shiftEdge : 0,
+    });
+    const edgeSettingsChanged = processedEdgeSettingsRef.current !== currentEdgeSettings;
     const needsServerExport =
       chosenFmt !== "png" ||
       backdropMode === "color" ||
       activeShadow ||
-      activeEcommerce;
+      activeEcommerce ||
+      edgeSettingsChanged;
 
     const ext = chosenFmt === "png_flat" ? "png" : chosenFmt;
     const filename =

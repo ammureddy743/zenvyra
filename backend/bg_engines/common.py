@@ -288,7 +288,10 @@ def decontaminate(rgb: np.ndarray, alpha: np.ndarray, strength: float = 0.85) ->
     nearest = rgb_f[core_idx[0], core_idx[1]]
     soft = (a > np.float32(0.01)) & (a < np.float32(0.97))
     fg = np.clip((rgb_f - (np.float32(1.0) - a[..., None]) * bg_rgb) / np.maximum(a[..., None], np.float32(0.05)), 0.0, 1.0)
-    w_base = (np.float32(0.6) * (np.float32(1.0) - a)).astype(np.float32)
+    # Honor the caller's decontamination strength. This is applied only to soft
+    # alpha pixels below; stronger correction removes colored backdrop spill
+    # that otherwise remains visible around hair and other fine edges.
+    w_base = (np.float32(np.clip(strength, 0.0, 1.0)) * (np.float32(1.0) - a)).astype(np.float32)
     # If fg remains wall-coloured, closer to bg than core, or carries light-wall luma spill, pull toward nearest core colour
     d_fg_bg = np.linalg.norm(fg - bg_rgb, axis=-1)
     d_near_bg = np.linalg.norm(nearest - bg_rgb, axis=-1)
@@ -940,7 +943,11 @@ def remove_foreign_fringe(
     colour_dist = np.linalg.norm(rgb_s - nearest_rgb, axis=-1)
 
     zone = (alpha_s > 0.03) & (dist_to_core >= 3) & ~core
-    foreign = zone & (colour_dist > 0.30) & (alpha_s < 0.75)
+    # Model masks can be confidently wrong on small attached background scraps,
+    # so don't restrict this cleanup to low-alpha pixels. The distance-from-core,
+    # colour disagreement, component-size, and thick-region guards below keep
+    # genuine subject interiors and broad clothing/accessories intact.
+    foreign = zone & (colour_dist > 0.30) & (alpha_s < 0.995)
     if not foreign.any():
         return alpha
 
