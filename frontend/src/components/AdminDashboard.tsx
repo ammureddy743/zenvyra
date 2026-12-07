@@ -6,6 +6,7 @@ import {
   AlertTriangle,
   BarChart3,
   KeyRound,
+  Layers3,
   Lock,
   LogOut,
   RefreshCw,
@@ -50,6 +51,21 @@ interface AdminMetricsResponse {
   tools: ToolMetric[];
   recent_errors: RecentError[];
   recent_logins?: LoginEvent[];
+  queue_depths?: {
+    background_removal: QueueMetric;
+    background_generation: QueueMetric;
+  };
+  credit_balances?: {
+    remaining: number;
+    users_at_zero: number;
+    users_counted: number;
+  } | null;
+}
+
+interface QueueMetric {
+  queued: number;
+  active: number;
+  capacity: number;
 }
 
 export function AdminDashboard() {
@@ -62,6 +78,7 @@ export function AdminDashboard() {
   const [metrics, setMetrics] = useState<AdminMetricsResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
 
   const loadMetrics = useCallback(async (activeKey: string) => {
     setLoading(true);
@@ -81,6 +98,7 @@ export function AdminDashboard() {
       if (!res.ok) throw new Error(`Backend returned ${res.status}`);
       const data = (await res.json()) as AdminMetricsResponse;
       setMetrics(data);
+      setLastUpdated(new Date());
       setAuthorized(true);
     } catch (err) {
       setError(
@@ -100,6 +118,14 @@ export function AdminDashboard() {
       void loadMetrics("");
     }
   }, [loadMetrics, user?.email]);
+
+  useEffect(() => {
+    if (!authorized) return;
+    const timer = window.setInterval(() => {
+      void loadMetrics(adminKey);
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, [adminKey, authorized, loadMetrics]);
 
   const handleDeveloperUnlock = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -202,6 +228,9 @@ export function AdminDashboard() {
         </div>
 
         <div className="flex items-center gap-2">
+          <span className="hidden text-[11px] text-zinc-500 sm:inline">
+            {lastUpdated ? `Updated ${lastUpdated.toLocaleTimeString()}` : "Waiting for metrics"}
+          </span>
           <button
             type="button"
             onClick={() => loadMetrics(adminKey)}
@@ -281,6 +310,47 @@ export function AdminDashboard() {
           </p>
         </div>
       </div>
+
+      <section className="grid grid-cols-1 gap-4 lg:grid-cols-3" aria-label="Live workload and credit metrics">
+        {([
+          ["Background removal", metrics?.queue_depths?.background_removal],
+          ["AI background generation", metrics?.queue_depths?.background_generation],
+        ] as const).map(([label, queue]) => (
+          <div key={label} className="rounded-2xl border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900">
+            <div className="flex items-center justify-between text-xs font-medium text-zinc-500">
+              <span>{label} queue</span>
+              <Layers3 className="h-4 w-4 text-cyan-500" />
+            </div>
+            <div className="mt-3 flex items-baseline gap-2">
+              <span className="text-3xl font-bold">{queue?.active ?? "—"}</span>
+              <span className="text-xs text-zinc-500">active / {queue?.capacity ?? "—"} capacity</span>
+            </div>
+            <p className="mt-1 text-xs text-zinc-500">{queue?.queued ?? "—"} waiting · current backend instance</p>
+            <div className="mt-4 h-2 overflow-hidden rounded-full bg-zinc-100 dark:bg-zinc-800" aria-label={`${label} queue capacity usage`}>
+              <div
+                className={`h-full rounded-full transition-[width] duration-500 ${queue && queue.capacity > 0 && (queue.active + queue.queued) / queue.capacity >= 0.8 ? "bg-amber-500" : "bg-gradient-to-r from-violet-500 to-cyan-500"}`}
+                style={{ width: `${queue?.capacity ? Math.min(100, ((queue.active + queue.queued) / queue.capacity) * 100) : 0}%` }}
+              />
+            </div>
+            <p className="mt-1 text-right text-[10px] text-zinc-400">{queue?.capacity ? Math.round(((queue.active + queue.queued) / queue.capacity) * 100) : 0}% capacity used</p>
+          </div>
+        ))}
+        <div className="rounded-2xl border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900">
+          <div className="flex items-center justify-between text-xs font-medium text-zinc-500">
+            <span>Daily credit balances</span>
+            <Activity className="h-4 w-4 text-amber-500" />
+          </div>
+          {metrics?.credit_balances ? (
+            <>
+              <div className="mt-3 text-3xl font-bold">{metrics.credit_balances.remaining}</div>
+              <p className="mt-1 text-xs text-zinc-500">credits remaining across {metrics.credit_balances.users_counted} profiles</p>
+              <p className="mt-1 text-xs text-zinc-500">{metrics.credit_balances.users_at_zero} profiles at zero credits</p>
+            </>
+          ) : (
+            <p className="mt-3 text-xs text-zinc-500">Credit totals appear after the admin metrics view is deployed and Supabase is connected.</p>
+          )}
+        </div>
+      </section>
 
       {/* Usage per Tool */}
       <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-6">

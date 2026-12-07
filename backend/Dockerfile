@@ -11,7 +11,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 # Pre-cache the models used by the default Studio tier. Without this, the first
 # production request downloads both large models while the user waits.
-RUN python -c "from rembg import new_session; new_session('u2netp'); new_session('isnet-general-use'); new_session('u2net_human_seg')"
+RUN python -c "from rembg import new_session; new_session('u2netp'); new_session('isnet-general-use'); new_session('u2net_human_seg'); new_session('birefnet-general')"
 
 COPY app ./app
 COPY bg_engines ./bg_engines

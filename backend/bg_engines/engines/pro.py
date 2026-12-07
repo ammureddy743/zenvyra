@@ -17,7 +17,7 @@ class ProEngine(Engine):
     tier = "pro"
     label = "Pro Quality (Recommended)"
     min_ram_gb = 1.8
-    primary_model = "isnet-general-use"
+    primary_model = "birefnet-general"
     max_model_side = 1280
     matting_side = 640
 

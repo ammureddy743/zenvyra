@@ -89,7 +89,9 @@ async def _try_pollinations(
     safe_h: int,
 ) -> tuple[bytes, str] | None:
     """Fast single-shot Pollinations attempt; immediately yields to AI Horde on 402/5xx."""
-    req_w, req_h = (512, 512) if (safe_w != safe_h) else (min(safe_w, 768), min(safe_h, 768))
+    scale = min(1.0, 768 / max(safe_w, safe_h))
+    req_w = max(256, round((safe_w * scale) / 64) * 64)
+    req_h = max(256, round((safe_h * scale) / 64) * 64)
     url = (
         f"https://image.pollinations.ai/prompt/{quote(full_prompt)}"
         f"?width={req_w}&height={req_h}"
@@ -115,7 +117,9 @@ async def _try_aihorde(
 ) -> tuple[bytes, str]:
     """Fallback to AI Horde anonymous text-to-image queue."""
     # Fast 512x512 with 15 steps & k_dpmpp_2m for quicker queue turnaround
-    horde_w, horde_h = 512, 512
+    horde_scale = 512 / max(safe_w, safe_h)
+    horde_w = max(256, round((safe_w * horde_scale) / 64) * 64)
+    horde_h = max(256, round((safe_h * horde_scale) / 64) * 64)
     horde_prompt = (
         f"{full_prompt} ### {negative_prompt}" if negative_prompt else full_prompt
     )

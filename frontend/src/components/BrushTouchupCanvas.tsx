@@ -24,14 +24,14 @@ interface BrushTouchupCanvasProps {
 }
 
 interface HistoryEntry {
-  imageData: ImageData;
-  alphaBlobUrl: string | null;
-  resultBlobUrl: string | null;
+  resultBlobUrl: string;
+  ownsResultBlobUrl: boolean;
 }
 
-function revokeEntryUrls(entry: HistoryEntry) {
-  if (entry.alphaBlobUrl) URL.revokeObjectURL(entry.alphaBlobUrl);
-  if (entry.resultBlobUrl) URL.revokeObjectURL(entry.resultBlobUrl);
+function revokeEntryUrl(entry: HistoryEntry, keepUrl: string | null) {
+  if (entry.ownsResultBlobUrl && entry.resultBlobUrl !== keepUrl) {
+    URL.revokeObjectURL(entry.resultBlobUrl);
+  }
 }
 
 export function BrushTouchupCanvas({
@@ -46,6 +46,7 @@ export function BrushTouchupCanvas({
   const stampCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const historyRef = useRef<HistoryEntry[]>([]);
   const historyIndexRef = useRef<number>(-1);
+  const isRestoringHistoryRef = useRef(false);
   const lastEmittedUrlRef = useRef<string | null>(null);
   const isDrawingRef = useRef(false);
   const lastPosRef = useRef<{ x: number; y: number } | null>(null);
@@ -124,11 +125,8 @@ export function BrushTouchupCanvas({
       origCtx?.drawImage(origImg, 0, 0, resImg.naturalWidth, resImg.naturalHeight);
       originalCanvasRef.current = origCanvas;
 
-      historyRef.current.forEach(revokeEntryUrls);
-      const initialSnapshot = ctx.getImageData(0, 0, canvas.width, canvas.height);
-      historyRef.current = [
-        { imageData: initialSnapshot, alphaBlobUrl: null, resultBlobUrl: null },
-      ];
+      historyRef.current.forEach((entry) => revokeEntryUrl(entry, lastEmittedUrlRef.current));
+      historyRef.current = [{ resultBlobUrl: resultSrc, ownsResultBlobUrl: false }];
       historyIndexRef.current = 0;
       syncHistoryFlags();
       setClickNotice(null);
@@ -142,10 +140,7 @@ export function BrushTouchupCanvas({
   useEffect(() => {
     return () => {
       historyRef.current.forEach((entry) => {
-        if (entry.alphaBlobUrl) URL.revokeObjectURL(entry.alphaBlobUrl);
-        if (entry.resultBlobUrl && entry.resultBlobUrl !== lastEmittedUrlRef.current) {
-          URL.revokeObjectURL(entry.resultBlobUrl);
-        }
+        revokeEntryUrl(entry, lastEmittedUrlRef.current);
       });
     };
   }, []);
@@ -264,7 +259,7 @@ export function BrushTouchupCanvas({
   );
 
   const emitCanvasSnapshot = useCallback(
-    async (alphaBlob?: Blob | null) => {
+    async () => {
       const canvas = canvasRef.current;
       if (!canvas) return null;
       const blob = await new Promise<Blob | null>((resolve) =>
@@ -272,43 +267,33 @@ export function BrushTouchupCanvas({
       );
       if (!blob) return null;
       const resultBlobUrl = URL.createObjectURL(blob);
-      const alphaBlobUrl = alphaBlob ? URL.createObjectURL(alphaBlob) : null;
       lastEmittedUrlRef.current = resultBlobUrl;
       onUpdatedResult(resultBlobUrl);
-      return { resultBlobUrl, alphaBlobUrl };
+      return resultBlobUrl;
     },
     [onUpdatedResult]
   );
 
   const commitHistory = useCallback(
-    async (alphaBlob?: Blob | null) => {
+    async () => {
       const canvas = canvasRef.current;
       const ctx = canvas?.getContext("2d");
       if (!canvas || !ctx) return;
 
-      const snapshot = ctx.getImageData(0, 0, canvas.width, canvas.height);
       const droppedRedo = historyRef.current.slice(historyIndexRef.current + 1);
-      droppedRedo.forEach((entry) => {
-        if (entry.alphaBlobUrl) URL.revokeObjectURL(entry.alphaBlobUrl);
-        if (entry.resultBlobUrl && entry.resultBlobUrl !== lastEmittedUrlRef.current) {
-          URL.revokeObjectURL(entry.resultBlobUrl);
-        }
-      });
+      droppedRedo.forEach((entry) => revokeEntryUrl(entry, lastEmittedUrlRef.current));
 
-      const urls = await emitCanvasSnapshot(alphaBlob);
+      const resultBlobUrl = await emitCanvasSnapshot();
+      if (!resultBlobUrl) return;
       const nextHistory = historyRef.current.slice(0, historyIndexRef.current + 1);
       nextHistory.push({
-        imageData: snapshot,
-        alphaBlobUrl: urls?.alphaBlobUrl ?? null,
-        resultBlobUrl: urls?.resultBlobUrl ?? null,
+        resultBlobUrl,
+        ownsResultBlobUrl: true,
       });
       if (nextHistory.length > 25) {
         const evicted = nextHistory.shift();
         if (evicted) {
-          if (evicted.alphaBlobUrl) URL.revokeObjectURL(evicted.alphaBlobUrl);
-          if (evicted.resultBlobUrl && evicted.resultBlobUrl !== lastEmittedUrlRef.current) {
-            URL.revokeObjectURL(evicted.resultBlobUrl);
-          }
+          revokeEntryUrl(evicted, lastEmittedUrlRef.current);
         }
       }
       historyRef.current = nextHistory;
@@ -318,47 +303,56 @@ export function BrushTouchupCanvas({
     [emitCanvasSnapshot]
   );
 
-  const handleUndo = useCallback(() => {
-    if (historyIndexRef.current <= 0) return;
-    historyIndexRef.current -= 1;
-    const entry = historyRef.current[historyIndexRef.current];
+  const restoreHistoryEntry = useCallback(async (entry: HistoryEntry) => {
     const canvas = canvasRef.current;
     const ctx = canvas?.getContext("2d");
-    if (!canvas || !ctx || !entry) return;
-    ctx.putImageData(entry.imageData, 0, 0);
-    syncHistoryFlags();
-    if (entry.resultBlobUrl) {
-      lastEmittedUrlRef.current = entry.resultBlobUrl;
-      onUpdatedResult(entry.resultBlobUrl);
-    } else {
-      void emitCanvasSnapshot().then((urls) => {
-        if (urls) {
-          entry.resultBlobUrl = urls.resultBlobUrl;
-        }
-      });
-    }
-  }, [emitCanvasSnapshot, onUpdatedResult]);
+    if (!canvas || !ctx) return false;
+    const image = new Image();
+    await new Promise<void>((resolve, reject) => {
+      image.onload = () => resolve();
+      image.onerror = () => reject(new Error("Could not restore this brush-history snapshot."));
+      image.src = entry.resultBlobUrl;
+    });
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
+    lastEmittedUrlRef.current = entry.resultBlobUrl;
+    onUpdatedResult(entry.resultBlobUrl);
+    return true;
+  }, [onUpdatedResult]);
 
-  const handleRedo = useCallback(() => {
-    if (historyIndexRef.current >= historyRef.current.length - 1) return;
-    historyIndexRef.current += 1;
-    const entry = historyRef.current[historyIndexRef.current];
-    const canvas = canvasRef.current;
-    const ctx = canvas?.getContext("2d");
-    if (!canvas || !ctx || !entry) return;
-    ctx.putImageData(entry.imageData, 0, 0);
-    syncHistoryFlags();
-    if (entry.resultBlobUrl) {
-      lastEmittedUrlRef.current = entry.resultBlobUrl;
-      onUpdatedResult(entry.resultBlobUrl);
-    } else {
-      void emitCanvasSnapshot().then((urls) => {
-        if (urls) {
-          entry.resultBlobUrl = urls.resultBlobUrl;
-        }
-      });
+  const handleUndo = useCallback(async () => {
+    const targetIndex = historyIndexRef.current - 1;
+    const entry = historyRef.current[targetIndex];
+    if (targetIndex < 0 || !entry || isRestoringHistoryRef.current) return;
+    isRestoringHistoryRef.current = true;
+    try {
+      if (await restoreHistoryEntry(entry)) {
+        historyIndexRef.current = targetIndex;
+        syncHistoryFlags();
+      }
+    } catch {
+      setClickNotice("Could not restore the previous brush edit.");
+    } finally {
+      isRestoringHistoryRef.current = false;
     }
-  }, [emitCanvasSnapshot, onUpdatedResult]);
+  }, [restoreHistoryEntry]);
+
+  const handleRedo = useCallback(async () => {
+    const targetIndex = historyIndexRef.current + 1;
+    const entry = historyRef.current[targetIndex];
+    if (targetIndex >= historyRef.current.length || !entry || isRestoringHistoryRef.current) return;
+    isRestoringHistoryRef.current = true;
+    try {
+      if (await restoreHistoryEntry(entry)) {
+        historyIndexRef.current = targetIndex;
+        syncHistoryFlags();
+      }
+    } catch {
+      setClickNotice("Could not restore the next brush edit.");
+    } finally {
+      isRestoringHistoryRef.current = false;
+    }
+  }, [restoreHistoryEntry]);
 
   const runClickRemove = useCallback(
     async (selection: { x: number; y: number } | { rect: [number, number, number, number] }) => {
@@ -435,7 +429,7 @@ export function BrushTouchupCanvas({
             srcPx[i + 3] = updatedMaskPx[i];
           }
           ctx.putImageData(currentData, 0, 0);
-          await commitHistory(newAlphaBlob);
+          await commitHistory();
         } finally {
           URL.revokeObjectURL(newAlphaUrl);
         }

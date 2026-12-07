@@ -11,6 +11,7 @@ import uuid
 from bg_engines import BgRemovalResult, process_background_removal
 from bg_engines.runtime import BgProcessingCancelled, estimate_seconds
 from app.services.memory_guard import log_heavy_end, log_heavy_start
+from app.services.credit_enforcement import refund_credit
 
 
 @dataclass
@@ -22,6 +23,7 @@ class BgJob:
     params: dict
     width: int
     height: int
+    credit_user_id: str | None = None
     created_at: float = field(default_factory=time.time)
     started_at: float | None = None
     status: str = "queued"
@@ -84,7 +86,22 @@ _RATE_WINDOW_S = 60.0
 _MAX_ACTIVE_OR_QUEUED = 8
 
 
-def submit_job(raw_bytes: bytes, tier: str, params: dict, owner: str, width: int, height: int) -> BgJob:
+def get_queue_metrics() -> dict[str, int]:
+    with _jobs_lock:
+        queued = sum(job.status == "queued" for job in _jobs.values())
+        active = sum(job.status in {"running", "refining"} for job in _jobs.values())
+    return {"queued": queued, "active": active, "capacity": _MAX_ACTIVE_OR_QUEUED}
+
+
+def submit_job(
+    raw_bytes: bytes,
+    tier: str,
+    params: dict,
+    owner: str,
+    width: int,
+    height: int,
+    credit_user_id: str | None = None,
+) -> BgJob:
     now = time.time()
     with _jobs_lock:
         for stale_id, stale in list(_jobs.items()):
@@ -99,7 +116,7 @@ def submit_job(raw_bytes: bytes, tier: str, params: dict, owner: str, width: int
         if active >= _MAX_ACTIVE_OR_QUEUED:
             raise BgJobQueueFull("Background-removal queue is full. Please retry shortly.")
         recent.append(now)
-        job = BgJob(uuid.uuid4().hex, owner, raw_bytes, tier, params, width, height)
+        job = BgJob(uuid.uuid4().hex, owner, raw_bytes, tier, params, width, height, credit_user_id=credit_user_id)
         _jobs[job.id] = job
         _executor.submit(_run_job, job)
         return job
@@ -111,6 +128,8 @@ def _run_job(job: BgJob) -> None:
             job.status = "cancelled"
             job.stage = "Cancelled"
             job.raw_bytes = b""
+            if job.credit_user_id:
+                refund_credit(job.credit_user_id)
             return
         job.started_at = time.time()
         job.status = "running"
@@ -141,12 +160,16 @@ def _run_job(job: BgJob) -> None:
             job.stage = "Cancelled"
             job.error = str(exc)
         log_heavy_end("bg-job", "cancelled", int((time.time() - (job.started_at or time.time())) * 1000))
+        if job.credit_user_id:
+            refund_credit(job.credit_user_id)
     except Exception as exc:
         with job.lock:
             job.status = "error"
             job.stage = "Failed"
             job.error = str(exc)
         log_heavy_end("bg-job", "error", int((time.time() - (job.started_at or time.time())) * 1000))
+        if job.credit_user_id:
+            refund_credit(job.credit_user_id)
     finally:
         job.raw_bytes = b""
 

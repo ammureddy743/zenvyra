@@ -109,7 +109,7 @@ def test_cached_engine_output_reused_when_only_feather_changes(monkeypatch: pyte
     assert first.image_bytes != second.image_bytes
 
 
-def test_person_model_full_resolution_skipped_without_face_or_mask_gap(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_pro_runs_person_model_when_memory_allows(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[tuple[str, int]] = []
 
     def segment(img: Image.Image, model: str, max_side: int) -> np.ndarray:
@@ -122,10 +122,9 @@ def test_person_model_full_resolution_skipped_without_face_or_mask_gap(monkeypat
     monkeypatch.setattr(models, "segment", segment)
     monkeypatch.setattr(models, "free", lambda **_kwargs: None)
     monkeypatch.setattr(pro, "available_ram_gb", lambda: 8.0)
-    monkeypatch.setattr(pro, "_preview_has_face", lambda _preview, _mask: False)
     log: list[str] = []
 
     ProEngine().build_union(Image.new("RGB", (1200, 800), (120, 120, 120)), log)
 
-    assert calls == [("isnet-general-use", 1280), ("u2net_human_seg", 512)]
-    assert any("skipped full person model" in item for item in log)
+    assert calls == [("birefnet-general", 1280), ("u2net_human_seg", 768)]
+    assert not any("skipped person model" in item for item in log)

@@ -226,7 +226,6 @@ def test_defringe_runs_in_non_quick_engines(
         dtype=np.float32,
     ))
     monkeypatch.setattr("bg_engines.engines.pro.available_ram_gb", lambda: 8.0)
-    monkeypatch.setattr("bg_engines.engines.pro._preview_has_face", lambda *_a: False)
     monkeypatch.setattr("bg_engines.engines.portrait.available_ram_gb", lambda: 8.0)
 
     out = ENGINES[tier].run(Image.fromarray(rgb, mode="RGB"))

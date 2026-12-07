@@ -218,7 +218,7 @@ def test_suggest_bg_stage_portrait_and_validation(monkeypatch: pytest.MonkeyPatc
     assert r_pro.status_code == 200
     assert r_pro.json()["suggested_tier"] == "pro"
 
-    # Crisp edge neutral object triggers balanced
+    # Pro is the default recommendation even for a crisp edge.
     def fake_seg_crisp(im: Image.Image, model: str, max_side: int) -> np.ndarray:
         sw, sh = im.size
         m = Image.fromarray(subj.astype(np.float32), mode="F").resize((sw, sh), Image.Resampling.NEAREST)
@@ -227,7 +227,7 @@ def test_suggest_bg_stage_portrait_and_validation(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(models, "segment", fake_seg_crisp)
     r_bal = client.post("/api/bg/suggest", files={"file": ("box.png", buf2.getvalue(), "image/png")})
     assert r_bal.status_code == 200
-    assert r_bal.json()["suggested_tier"] == "balanced"
+    assert r_bal.json()["suggested_tier"] == "pro"
 
 
 def test_mask_export_returns_grayscale_png_full_size(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -686,9 +686,7 @@ def test_consensus_removes_model_a_soft_region_keeps_model_b_thick_hat(
 
     monkeypatch.setattr(models, "segment", fake_consensus_seg)
     monkeypatch.setattr("bg_engines.engines.pro.available_ram_gb", lambda: 8.0)
-    # This fixture represents a portrait; force the fast preview face gate so
-    # the full person-model mask participates in consensus.
-    monkeypatch.setattr("bg_engines.engines.pro._preview_has_face", lambda *_args: True)
+    # The person-specific mask participates whenever sufficient RAM is available.
 
     engine = ProEngine()
     out = engine.run(Image.fromarray(rgb, mode="RGB"))
@@ -707,8 +705,8 @@ def test_consensus_strips_attached_shelf_and_wall_text_from_general_model(
     hat = ((xx - 155) ** 2 / 36 ** 2 + (yy - 95) ** 2 / 24 ** 2) <= 1.0
     # Attached background shelf touching bottom-left of body (confident in general model only)
     shelf = (xx >= 55) & (xx <= 155) & (yy >= 200) & (yy <= 300) & (~body)
-    # Pinkish wall sign near the hat with slight person-model halo bleed (< 0.35)
-    wall_text = (xx >= 90) & (xx <= 125) & (yy >= 75) & (yy <= 105) & (~hat)
+    # Wall sign on the background, outside the face-protection region.
+    wall_text = (xx >= 35) & (xx <= 75) & (yy >= 65) & (yy <= 72)
 
     rgb = np.full((h, w, 3), 240, dtype=np.uint8)
     rgb[body] = (32, 52, 74)
@@ -732,7 +730,12 @@ def test_consensus_strips_attached_shelf_and_wall_text_from_general_model(
 
     monkeypatch.setattr(models, "segment", fake_seg)
     monkeypatch.setattr("bg_engines.engines.pro.available_ram_gb", lambda: 8.0)
-    monkeypatch.setattr("bg_engines.engines.pro._preview_has_face", lambda *_args: True)
+    # The synthetic RGB fixture can trigger the heuristic face detector; this
+    # test isolates consensus removal of mask-A background artifacts.
+    monkeypatch.setattr(
+        "bg_engines.common._detect_face_ellipse",
+        lambda _rgb, alpha: np.zeros(alpha.shape, dtype=bool),
+    )
 
     out = ProEngine().run(Image.fromarray(rgb, mode="RGB"))
     assert float(out.alpha[shelf].mean()) < 0.10
@@ -805,7 +808,6 @@ def test_consensus_preserves_white_skirt_when_person_model_misses_it(
 
     monkeypatch.setattr(models, "segment", fake_seg)
     monkeypatch.setattr("bg_engines.engines.pro.available_ram_gb", lambda: 8.0)
-    monkeypatch.setattr("bg_engines.engines.pro._preview_has_face", lambda *_args: True)
     monkeypatch.setattr("bg_engines.engines.portrait.available_ram_gb", lambda: 8.0)
 
     for engine in (PortraitEngine(), ProEngine()):
@@ -881,7 +883,7 @@ def test_retry_runs_once_on_bad_initial_score(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(bg_engines, "available_ram_gb", lambda: 8.0)
 
     res = process_background_removal(raw_bytes, tier="quick")
-    assert len(calls) == 2  # initial quick + exactly 1 retry (balanced)
+    assert len(calls) == 4  # quick and one balanced retry, each runs two segmentation models
     assert res.tier_requested == "quick"
     assert res.tier_used == "balanced"
     assert res.score is not None and res.score["ok"] is True

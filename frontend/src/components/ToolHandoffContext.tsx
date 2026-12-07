@@ -9,7 +9,8 @@ interface ToolHandoffContextValue {
     filename: string,
     targetHref: string
   ) => Promise<void>;
-  consumePendingFile: () => File | null;
+  sendAssetToEditor: (imageUrl: string, filename: string) => Promise<void>;
+  consumePendingFile: () => { file: File; mode: "process" | "cutout" } | null;
 }
 
 const ToolHandoffContext = createContext<ToolHandoffContextValue | null>(null);
@@ -20,7 +21,7 @@ export function ToolHandoffProvider({
   children: React.ReactNode;
 }) {
   const router = useRouter();
-  const pendingFileRef = useRef<File | null>(null);
+  const pendingFileRef = useRef<{ file: File; mode: "process" | "cutout" } | null>(null);
 
   const sendToTool = useCallback(
     async (imageUrl: string, filename: string, targetHref: string) => {
@@ -30,7 +31,7 @@ export function ToolHandoffProvider({
         const mime = blob.type || "image/png";
         const ext = mime.includes("jpeg") ? "jpg" : "png";
         const safeName = filename.replace(/\.[^/.]+$/, "") + `.${ext}`;
-        pendingFileRef.current = new File([blob], safeName, { type: mime });
+        pendingFileRef.current = { file: new File([blob], safeName, { type: mime }), mode: "process" };
         router.push(targetHref);
       } catch {
         // Fallback: navigate even if blob conversion fails
@@ -40,6 +41,17 @@ export function ToolHandoffProvider({
     [router]
   );
 
+  const sendAssetToEditor = useCallback(async (imageUrl: string, filename: string) => {
+    const response = await fetch(imageUrl);
+    if (!response.ok) throw new Error("Could not open this saved image.");
+    const blob = await response.blob();
+    const mime = blob.type || "image/png";
+    const ext = mime.includes("jpeg") ? "jpg" : mime.includes("webp") ? "webp" : "png";
+    const safeName = filename.replace(/\.[^/.]+$/, "") + `.${ext}`;
+    pendingFileRef.current = { file: new File([blob], safeName, { type: mime }), mode: "cutout" };
+    router.push("/tools/background-remover?edit=saved");
+  }, [router]);
+
   const consumePendingFile = useCallback(() => {
     const file = pendingFileRef.current;
     pendingFileRef.current = null;
@@ -47,7 +59,7 @@ export function ToolHandoffProvider({
   }, []);
 
   return (
-    <ToolHandoffContext.Provider value={{ sendToTool, consumePendingFile }}>
+    <ToolHandoffContext.Provider value={{ sendToTool, sendAssetToEditor, consumePendingFile }}>
       {children}
     </ToolHandoffContext.Provider>
   );

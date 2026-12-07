@@ -2,7 +2,7 @@ from io import BytesIO
 import json
 import logging
 
-from fastapi import APIRouter, File, Form, HTTPException, Query, Request, Response, UploadFile
+from fastapi import APIRouter, File, Form, Header, HTTPException, Query, Request, Response, UploadFile
 from fastapi.concurrency import run_in_threadpool
 import numpy as np
 from PIL import Image, ImageOps
@@ -23,6 +23,14 @@ from app.services.bg_jobs import (
     get_job,
     submit_job,
 )
+from app.services.credit_enforcement import (
+    CreditAuthError,
+    CreditLimitReached,
+    CreditServiceUnavailable,
+    credit_enforcement_configured,
+    refund_credit,
+    reserve_credit,
+)
 
 logger = logging.getLogger("zenvyra.api.bg_studio")
 router = APIRouter(prefix="/api/bg", tags=["Background Studio"])
@@ -42,6 +50,7 @@ def _job_owner(request: Request) -> str:
 @router.post("/process")
 async def create_bg_job(
     request: Request,
+    authorization: str | None = Header(default=None),
     file: UploadFile = File(...),
     tier: str = Form("pro"),
     bg_color: str = Form("#ffffff"),
@@ -87,18 +96,42 @@ async def create_bg_job(
         "keep_icc": keep_icc,
         "export_format": "png",
     }
+    credit_user_id: str | None = None
+    remaining_credits: int | None = None
+    if credit_enforcement_configured():
+        scheme, _, token = (authorization or "").partition(" ")
+        if scheme.lower() != "bearer" or not token.strip():
+            raise HTTPException(status_code=401, detail="Sign in to use background removal.")
+        try:
+            credit_user_id, remaining_credits = await run_in_threadpool(reserve_credit, token.strip())
+        except CreditAuthError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
+        except CreditLimitReached as exc:
+            raise HTTPException(status_code=402, detail=str(exc)) from exc
+        except CreditServiceUnavailable as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
     try:
-        job = submit_job(raw, tier, params, _job_owner(request), width, height)
+        job = submit_job(raw, tier, params, _job_owner(request), width, height, credit_user_id=credit_user_id)
     except BgJobRateLimited as exc:
+        if credit_user_id:
+            await run_in_threadpool(refund_credit, credit_user_id)
         raise HTTPException(status_code=429, detail=str(exc)) from exc
     except BgJobQueueFull as exc:
+        if credit_user_id:
+            await run_in_threadpool(refund_credit, credit_user_id)
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except Exception:
+        if credit_user_id:
+            await run_in_threadpool(refund_credit, credit_user_id)
+        raise
     estimate, measured = estimate_seconds(tier, width * height)
     return {
         "job_id": job.id,
         "status": "queued",
         "estimated_seconds": round(estimate),
         "estimate_measured": measured,
+        "credits_remaining": remaining_credits,
     }
 
 
@@ -198,7 +231,9 @@ def _suggest_stage_sync(raw_bytes: bytes) -> dict[str, str]:
                         "reason": "fine edges: hair, fur, or glass",
                     }
 
-        return {"suggested_tier": "balanced", "reason": "clean subject silhouette"}
+        # Keep the recommended Studio tier as the default for clean silhouettes too.
+        # Standard uses a lighter segmentation model and often loses fine boundaries.
+        return {"suggested_tier": "pro", "reason": "recommended Studio quality"}
     except Exception as exc:
         logger.warning("Stage suggestion fallback to pro: %s", exc)
         return {"suggested_tier": "pro", "reason": "default studio quality"}

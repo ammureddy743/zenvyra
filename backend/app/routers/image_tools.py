@@ -3,7 +3,7 @@ from io import BytesIO
 import re
 from typing import Literal, cast
 
-from fastapi import APIRouter, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi import APIRouter, File, Form, Header, HTTPException, Request, Response, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from PIL import Image, ImageOps, UnidentifiedImageError
 
@@ -25,6 +25,14 @@ from app.services.memory_guard import (
     log_heavy_end,
     log_heavy_start,
     low_ram_503_response,
+)
+from app.services.credit_enforcement import (
+    CreditAuthError,
+    CreditLimitReached,
+    CreditServiceUnavailable,
+    credit_enforcement_configured,
+    refund_credit,
+    reserve_credit,
 )
 from app.services.object_remover import process_object_removal
 from app.services.passport_maker import PassportPreset, process_passport_photo
@@ -85,6 +93,7 @@ def _resolve_tier(tier: str | None, model: str | None) -> Tier:
 
 @router.post("/remove-background")
 async def remove_background(
+    authorization: str | None = Header(default=None),
     file: UploadFile = File(...),
     tier: str | None = Form(None),
     model: str | None = Form(None),
@@ -163,6 +172,20 @@ async def remove_background(
     engine_fmt = cast(ExportFormat, norm_fmt)
     log_heavy_start("remove-background", f"{len(raw_bytes)}B", resolved_tier)
 
+    credit_user_id: str | None = None
+    if credit_enforcement_configured():
+        scheme, _, token = (authorization or "").partition(" ")
+        if scheme.lower() != "bearer" or not token.strip():
+            raise HTTPException(status_code=401, detail="Sign in to use background removal.")
+        try:
+            credit_user_id, _ = await run_in_threadpool(reserve_credit, token.strip())
+        except CreditAuthError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
+        except CreditLimitReached as exc:
+            raise HTTPException(status_code=402, detail=str(exc)) from exc
+        except CreditServiceUnavailable as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
     try:
         result = await run_in_threadpool(
             process_background_removal,
@@ -186,13 +209,19 @@ async def remove_background(
             composite_bg=composite_bg,
         )
     except EngineBusyError as exc:
+        if credit_user_id:
+            await run_in_threadpool(refund_credit, credit_user_id)
         raise HTTPException(status_code=503, detail=str(exc))
     except UnidentifiedImageError:
+        if credit_user_id:
+            await run_in_threadpool(refund_credit, credit_user_id)
         raise HTTPException(
             status_code=400,
             detail="Could not read image. Please upload a valid JPG, PNG, or WebP file.",
         )
     except Exception as exc:
+        if credit_user_id:
+            await run_in_threadpool(refund_credit, credit_user_id)
         logger.exception("Background removal failed: %s", exc)
         raise HTTPException(
             status_code=500,

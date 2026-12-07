@@ -4,6 +4,8 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Archive,
+  BookmarkCheck,
+  BookmarkPlus,
   Brush,
   CheckCircle2,
   Download,
@@ -24,6 +26,8 @@ import { useToolHandoff } from "./ToolHandoffContext";
 import { SendToToolBar } from "./SendToToolBar";
 import { API_BASE, fetchWithBackendWakeup } from "@/lib/api";
 import { createZip } from "@/lib/zip";
+import { makeAssetThumbnail, saveAsset as persistAsset } from "@/lib/assetLibrary";
+import { getSupabaseClient } from "@/lib/supabase";
 
 const MAX_BYTES = 100 * 1024 * 1024;
 const IMAGE_EXT_RE = /\.(jpe?g|png|webp|gif|bmp|avif|tiff?|heic|heif)$/i;
@@ -71,11 +75,20 @@ async function prepareUploadImage(file: File, maxSide = 6000): Promise<File> {
   }
 }
 
+async function getBackgroundAuthHeaders(): Promise<HeadersInit | undefined> {
+  const supabase = getSupabaseClient();
+  if (!supabase) return undefined;
+  const { data } = await supabase.auth.getSession();
+  return data.session?.access_token
+    ? { Authorization: `Bearer ${data.session.access_token}` }
+    : undefined;
+}
+
 type BgTier = "quick" | "balanced" | "portrait" | "pro" | "ultra";
 
 type ExportFormat = "png" | "jpg" | "webp" | "tiff";
 type StudioView = "compare" | "brush";
-type BackdropMode = "transparent" | "color";
+type BackdropMode = "transparent" | "color" | "image";
 
 interface StageFeatures {
   max_output_px: number;
@@ -392,6 +405,8 @@ export function BackgroundRemoverStudio() {
   const maskCacheRef = useRef<{ key: string; url: string } | null>(null);
   const solidCacheRef = useRef<Map<string, string>>(new Map());
   const processedEdgeSettingsRef = useRef<string | null>(null);
+  const generatedBackgroundRef = useRef<string | null>(null);
+  const backgroundGenerationSeqRef = useRef(0);
 
   const [file, setFile] = useState<File | null>(null);
   const [originalUrl, setOriginalUrl] = useState<string | null>(null);
@@ -407,6 +422,10 @@ export function BackgroundRemoverStudio() {
 
   const [backdropMode, setBackdropMode] = useState<BackdropMode>("transparent");
   const [bgColor, setBgColor] = useState<string>("#ffffff");
+  const [backgroundPrompt, setBackgroundPrompt] = useState("");
+  const [generatedBackgroundUrl, setGeneratedBackgroundUrl] = useState<string | null>(null);
+  const [isGeneratingBackground, setIsGeneratingBackground] = useState(false);
+  const [backgroundGenerationStage, setBackgroundGenerationStage] = useState("Starting background generation");
   const [isDownloadingBg, setIsDownloadingBg] = useState<boolean>(false);
 
   const [feather, setFeather] = useState<number>(0);
@@ -440,6 +459,8 @@ export function BackgroundRemoverStudio() {
   const [isBatchProcessing, setIsBatchProcessing] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
   const [isDownloadingMask, setIsDownloadingMask] = useState(false);
+  const [isSavingAsset, setIsSavingAsset] = useState(false);
+  const [assetSaved, setAssetSaved] = useState(false);
   const [hasEditedAlpha, setHasEditedAlpha] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [processingMs, setProcessingMs] = useState<number | null>(null);
@@ -454,6 +475,132 @@ export function BackgroundRemoverStudio() {
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
   const [qualityWarning, setQualityWarning] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  useEffect(() => () => {
+    if (generatedBackgroundRef.current) URL.revokeObjectURL(generatedBackgroundRef.current);
+  }, []);
+
+  useEffect(() => {
+    setAssetSaved(false);
+  }, [file?.name, resultUrl, backdropMode, generatedBackgroundUrl]);
+
+  const replaceGeneratedBackground = (url: string | null) => {
+    if (generatedBackgroundRef.current) URL.revokeObjectURL(generatedBackgroundRef.current);
+    generatedBackgroundRef.current = url;
+    setGeneratedBackgroundUrl(url);
+  };
+
+  const generateBackground = async () => {
+    const generationSeq = ++backgroundGenerationSeqRef.current;
+    const prompt = backgroundPrompt.trim();
+    if (!resultUrl) {
+      setErrorMsg("Remove the photo background first, then generate a replacement.");
+      return;
+    }
+    if (prompt.length < 2) {
+      setErrorMsg("Describe the background you want, such as “sunset beach at golden hour”.");
+      return;
+    }
+    if (!isUnlimited && credits <= 0) {
+      setErrorMsg("Daily free credits exhausted.");
+      return;
+    }
+
+    const sourceW = dimensions?.w ?? 1024;
+    const sourceH = dimensions?.h ?? 1024;
+    const scale = Math.min(1, 1280 / Math.max(sourceW, sourceH));
+    const width = Math.max(512, Math.round((sourceW * scale) / 64) * 64);
+    const height = Math.max(512, Math.round((sourceH * scale) / 64) * 64);
+    setIsGeneratingBackground(true);
+    setErrorMsg(null);
+    try {
+      const formData = new FormData();
+      formData.append("prompt", prompt);
+      formData.append("style", "photorealistic");
+      formData.append("width", String(width));
+      formData.append("height", String(height));
+      const supabase = getSupabaseClient();
+      const { data: sessionData } = supabase ? await supabase.auth.getSession() : { data: { session: null } };
+      const accessToken = sessionData.session?.access_token;
+      const response = await fetchWithBackendWakeup("/api/v1/generate-background", {
+        method: "POST",
+        body: formData,
+        ...(accessToken ? { headers: { Authorization: `Bearer ${accessToken}` } } : {}),
+      });
+      if (!response.ok) {
+        const error = await response.json().catch(() => null);
+        throw new Error(error?.detail || "Could not generate this background. Please try again.");
+      }
+      const { job_id: jobId } = await response.json();
+      if (!jobId) throw new Error("The background-generation job was not created.");
+
+      let consecutivePollFailures = 0;
+      let completed = false;
+      for (let attempt = 0; attempt < 120; attempt++) {
+        let statusResponse: Response | null = null;
+        try {
+          statusResponse = await fetch(`${API_BASE}/api/v1/generate-background/jobs/${jobId}`, {
+            cache: "no-store",
+          });
+        } catch {
+          statusResponse = null;
+        }
+        if (!statusResponse || statusResponse.status >= 500) {
+          consecutivePollFailures += 1;
+          if (consecutivePollFailures > 5) {
+            throw new Error("Lost connection while waiting for the AI background. Please try again.");
+          }
+          await new Promise((resolve) => window.setTimeout(resolve, 1500));
+          continue;
+        }
+        if (statusResponse.status === 404) {
+          throw new Error("The background-generation job expired. Please generate it again.");
+        }
+        if (!statusResponse.ok) {
+          throw new Error("Could not read background-generation progress. Please retry.");
+        }
+
+        consecutivePollFailures = 0;
+        const status = await statusResponse.json();
+        setBackgroundGenerationStage(
+          status.status === "queued"
+            ? `Waiting in queue${status.queue_position ? ` (${status.queue_position})` : ""}`
+            : "Creating your background…"
+        );
+        if (status.status === "error") {
+          throw new Error(status.error || "Background generation failed. Please try again.");
+        }
+        if (status.status === "complete") {
+          const imageResponse = await fetch(`${API_BASE}/api/v1/generate-background/jobs/${jobId}/result`, {
+            cache: "no-store",
+          });
+          if (!imageResponse.ok) {
+            throw new Error("The generated background could not be downloaded. Please retry.");
+          }
+          const nextUrl = URL.createObjectURL(await imageResponse.blob());
+          consumeCredit();
+          if (generationSeq !== backgroundGenerationSeqRef.current) {
+            URL.revokeObjectURL(nextUrl);
+            completed = true;
+            break;
+          }
+          replaceGeneratedBackground(nextUrl);
+          setBackdropMode("image");
+          completed = true;
+          break;
+        }
+        await new Promise((resolve) => window.setTimeout(resolve, 1000));
+      }
+      if (!completed) throw new Error("Background generation took too long. Please try again.");
+    } catch (error) {
+      if (generationSeq === backgroundGenerationSeqRef.current) {
+        setErrorMsg(error instanceof Error ? error.message : "Could not generate this background.");
+      }
+    } finally {
+      setIsGeneratingBackground(false);
+      setBackgroundGenerationStage("Starting background generation");
+    }
+  };
 
   const activeStage = stages.find((s) => s.id === tier) ?? FALLBACK_STAGES[3];
   const stageFeatures = activeStage.features;
@@ -538,7 +685,8 @@ export function BackgroundRemoverStudio() {
 
   useEffect(() => {
     const incoming = consumePendingFile();
-    if (incoming) handleSelectedFile(incoming);
+    if (incoming?.mode === "cutout") handleOpenSavedCutout(incoming.file);
+    else if (incoming) handleSelectedFile(incoming.file);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -588,9 +736,14 @@ export function BackgroundRemoverStudio() {
           formData.append("keep_icc", String(keepIcc));
         }
 
+        const supabase = getSupabaseClient();
+        const { data: sessionData } = supabase ? await supabase.auth.getSession() : { data: { session: null } };
+        const accessToken = sessionData.session?.access_token;
+
         const response = await fetchWithBackendWakeup("/api/bg/process", {
           method: "POST",
           body: formData,
+          ...(accessToken ? { headers: { Authorization: `Bearer ${accessToken}` } } : {}),
         });
 
         if (!response.ok) {
@@ -737,7 +890,13 @@ export function BackgroundRemoverStudio() {
 
   const handleSelectedFile = useCallback(
     (selected: File) => {
+      backgroundGenerationSeqRef.current += 1;
       setErrorMsg(null);
+      if (generatedBackgroundRef.current) URL.revokeObjectURL(generatedBackgroundRef.current);
+      generatedBackgroundRef.current = null;
+      setGeneratedBackgroundUrl(null);
+      setBackgroundPrompt("");
+      setBackdropMode("transparent");
       setQualityWarning(null);
       setSuggestedNote(null);
       setResultUrl(null);
@@ -813,6 +972,29 @@ export function BackgroundRemoverStudio() {
     },
     [stages]
   );
+
+  const handleOpenSavedCutout = useCallback((savedFile: File) => {
+    if (!isImageFile(savedFile) || savedFile.size > MAX_BYTES) {
+      setErrorMsg("This saved asset cannot be opened as an image.");
+      return;
+    }
+    const objectUrl = URL.createObjectURL(savedFile);
+    const probe = new Image();
+    probe.onload = () => setDimensions({ w: probe.naturalWidth, h: probe.naturalHeight });
+    probe.onerror = () => setErrorMsg("Could not open this saved image.");
+    probe.src = objectUrl;
+    setFile(savedFile);
+    setOriginalUrl(objectUrl);
+    setResultUrl(objectUrl);
+    setBackdropMode("transparent");
+    setGeneratedBackgroundUrl(null);
+    setBackgroundPrompt("");
+    setStudioView("brush");
+    setHasEditedAlpha(true);
+    setTierUsed("Saved asset");
+    setErrorMsg(null);
+    setQualityWarning(null);
+  }, []);
 
   const handleSampleClick = async (sample: (typeof SAMPLES)[number]) => {
     try {
@@ -916,6 +1098,7 @@ export function BackgroundRemoverStudio() {
             method: "POST",
             body: formData,
             signal: controller.signal,
+            headers: await getBackgroundAuthHeaders(),
           });
           window.clearTimeout(timeoutId);
 
@@ -1042,9 +1225,11 @@ export function BackgroundRemoverStudio() {
           const resp = await fetch(`${API_BASE}/api/v1/remove-background`, {
             method: "POST",
             body: fd,
+            headers: await getBackgroundAuthHeaders(),
           });
           if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
           blob = await resp.blob();
+          consumeCredit();
         }
         entries.push({ name: filename, data: blob });
       }
@@ -1145,12 +1330,14 @@ export function BackgroundRemoverStudio() {
       const response = await fetchWithBackendWakeup("/api/v1/remove-background", {
         method: "POST",
         body: formData,
+        headers: await getBackgroundAuthHeaders(),
       });
       if (!response.ok) {
         const errJson = await response.json().catch(() => null);
         throw new Error(errJson?.detail || "Could not export processed image.");
       }
       const blob = await response.blob();
+      consumeCredit();
       const url = URL.createObjectURL(blob);
       solidCacheRef.current.set(cacheKey, url);
       const a = document.createElement("a");
@@ -1169,7 +1356,15 @@ export function BackgroundRemoverStudio() {
   const handleDownload = async (overrideFmt?: "png" | "png_flat" | "jpg" | "webp" | "tiff") => {
     if (!resultUrl || !file) return;
     const baseName = file.name.replace(/\.[^/.]+$/, "");
-    const chosenFmt = overrideFmt ?? (backdropMode === "color" && exportFormat === "png" ? "png_flat" : exportFormat);
+    const chosenFmt = overrideFmt ?? (backdropMode !== "transparent" && exportFormat === "png" ? "png_flat" : exportFormat);
+    if (backdropMode === "image" && !generatedBackgroundUrl) {
+      setErrorMsg("Generate an AI background before downloading this composite.");
+      return;
+    }
+    if (backdropMode === "image" && chosenFmt === "tiff") {
+      setErrorMsg("AI background composites can currently be downloaded as PNG, JPEG, or WebP.");
+      return;
+    }
     const activeShadow = stageFeatures.drop_shadow && dropShadowEnabled;
     const activeEcommerce = stageFeatures.ecommerce_preset && ecommerceEnabled;
     const currentEdgeSettings = JSON.stringify({
@@ -1180,15 +1375,17 @@ export function BackgroundRemoverStudio() {
     });
     const edgeSettingsChanged = processedEdgeSettingsRef.current !== currentEdgeSettings;
     const needsServerExport =
-      chosenFmt !== "png" ||
+      backdropMode !== "image" && (chosenFmt !== "png" ||
       backdropMode === "color" ||
       activeShadow ||
       activeEcommerce ||
-      edgeSettingsChanged;
+      edgeSettingsChanged);
 
     const ext = chosenFmt === "png_flat" ? "png" : chosenFmt;
     const filename =
-      backdropMode === "color" || chosenFmt === "jpg" || chosenFmt === "png_flat"
+      backdropMode === "image"
+        ? `${baseName}-ai-background.${ext}`
+        : backdropMode === "color" || chosenFmt === "jpg" || chosenFmt === "png_flat"
         ? `${baseName}-${getBgColorSlug(bgColor)}.${ext}`
         : `${baseName}-cutout.${ext}`;
 
@@ -1222,10 +1419,28 @@ export function BackgroundRemoverStudio() {
       const ctx = canvas.getContext("2d");
       if (!ctx) return;
 
+      if (backdropMode === "image" && generatedBackgroundUrl) {
+        try {
+          const bg = new Image();
+          bg.crossOrigin = "anonymous";
+          await new Promise<void>((resolve, reject) => {
+            bg.onload = () => resolve();
+            bg.onerror = () => reject(new Error("Could not load the generated background."));
+            bg.src = generatedBackgroundUrl;
+          });
+          const coverScale = Math.max(canvas.width / bg.naturalWidth, canvas.height / bg.naturalHeight);
+          const bgWidth = bg.naturalWidth * coverScale;
+          const bgHeight = bg.naturalHeight * coverScale;
+          ctx.drawImage(bg, (canvas.width - bgWidth) / 2, (canvas.height - bgHeight) / 2, bgWidth, bgHeight);
+        } catch (error) {
+          setErrorMsg(error instanceof Error ? error.message : "Could not load the generated background.");
+          return;
+        }
+      }
+
       if (
         backdropMode === "color" ||
-        chosenFmt === "jpg" ||
-        chosenFmt === "png_flat"
+        (backdropMode !== "image" && (chosenFmt === "jpg" || chosenFmt === "png_flat"))
       ) {
         ctx.fillStyle = bgColor;
         ctx.fillRect(0, 0, canvas.width, canvas.height);
@@ -1295,7 +1510,7 @@ export function BackgroundRemoverStudio() {
         }
       }
 
-      const mime = chosenFmt === "jpg" ? "image/jpeg" : "image/png";
+      const mime = chosenFmt === "jpg" ? "image/jpeg" : chosenFmt === "webp" ? "image/webp" : "image/png";
       outCanvas.toBlob(
         (blob) => {
           if (!blob) return;
@@ -1311,6 +1526,78 @@ export function BackgroundRemoverStudio() {
       );
     };
     fg.src = resultUrl;
+  };
+
+  const handleSaveToLibrary = async () => {
+    if (!resultUrl || !file || isSavingAsset) return;
+    if (backdropMode === "image" && !generatedBackgroundUrl) {
+      setErrorMsg("Generate an AI background before saving this composite.");
+      return;
+    }
+    setIsSavingAsset(true);
+    setAssetSaved(false);
+    setErrorMsg(null);
+    try {
+      let imageBlob: Blob;
+      const assetType = backdropMode === "transparent" ? "cutout" : "composite";
+      if (assetType === "cutout") {
+        const response = await fetch(resultUrl);
+        if (!response.ok) throw new Error("Could not read the finished cutout.");
+        imageBlob = await response.blob();
+      } else {
+        const foreground = await new Promise<HTMLImageElement>((resolve, reject) => {
+          const image = new Image();
+          image.onload = () => resolve(image);
+          image.onerror = () => reject(new Error("Could not read the finished cutout."));
+          image.src = resultUrl;
+        });
+        const canvas = document.createElement("canvas");
+        canvas.width = foreground.naturalWidth;
+        canvas.height = foreground.naturalHeight;
+        const context = canvas.getContext("2d");
+        if (!context) throw new Error("Could not prepare the composite for saving.");
+        if (backdropMode === "color") {
+          context.fillStyle = bgColor;
+          context.fillRect(0, 0, canvas.width, canvas.height);
+        } else if (generatedBackgroundUrl) {
+          const background = await new Promise<HTMLImageElement>((resolve, reject) => {
+            const image = new Image();
+            image.onload = () => resolve(image);
+            image.onerror = () => reject(new Error("Could not load the generated background."));
+            image.src = generatedBackgroundUrl;
+          });
+          const scale = Math.max(canvas.width / background.naturalWidth, canvas.height / background.naturalHeight);
+          const width = background.naturalWidth * scale;
+          const height = background.naturalHeight * scale;
+          context.drawImage(background, (canvas.width - width) / 2, (canvas.height - height) / 2, width, height);
+        }
+        context.drawImage(foreground, 0, 0);
+        imageBlob = await new Promise<Blob>((resolve, reject) => {
+          canvas.toBlob((blob) => blob ? resolve(blob) : reject(new Error("Could not encode the composite.")), "image/png");
+        });
+      }
+
+      const baseName = file.name.replace(/\.[^/.]+$/, "") || "zenvyra-image";
+      const suffix = backdropMode === "image" ? "ai-background" : backdropMode === "color" ? "composite" : "cutout";
+      const name = `${baseName}-${suffix}.png`;
+      const thumbnail = await makeAssetThumbnail(imageBlob);
+      await persistAsset({
+        id: crypto.randomUUID(),
+        name,
+        savedAt: Date.now(),
+        type: assetType,
+        mimeType: imageBlob.type || "image/png",
+        size: imageBlob.size,
+        image: imageBlob,
+        thumbnail,
+        ...(backdropMode === "image" && backgroundPrompt.trim() ? { promptUsed: backgroundPrompt.trim() } : {}),
+      });
+      setAssetSaved(true);
+    } catch (error) {
+      setErrorMsg(error instanceof Error ? error.message : "Could not save this asset. Check available browser storage and retry.");
+    } finally {
+      setIsSavingAsset(false);
+    }
   };
 
   const handleDownloadMask = async () => {
@@ -1387,6 +1674,7 @@ export function BackgroundRemoverStudio() {
       const response = await fetchWithBackendWakeup("/api/v1/remove-background", {
         method: "POST",
         body: formData,
+        headers: await getBackgroundAuthHeaders(),
       });
       if (!response.ok) {
         const errJson = await response.json().catch(() => null);
@@ -1394,6 +1682,7 @@ export function BackgroundRemoverStudio() {
       }
 
       const blob = await response.blob();
+      consumeCredit();
       const maskUrl = URL.createObjectURL(blob);
       if (maskCacheRef.current) {
         URL.revokeObjectURL(maskCacheRef.current.url);
@@ -1413,6 +1702,7 @@ export function BackgroundRemoverStudio() {
   };
 
   const resetAll = () => {
+    backgroundGenerationSeqRef.current += 1;
     setFile(null);
     setOriginalUrl(null);
     setResultUrl(null);
@@ -1446,6 +1736,8 @@ export function BackgroundRemoverStudio() {
     setKeepIcc(true);
     setOutlinePx(0);
     setTrimTransparent(false);
+    replaceGeneratedBackground(null);
+    setBackgroundPrompt("");
     setBackdropMode("transparent");
     setStudioView("compare");
   };
@@ -1634,14 +1926,45 @@ export function BackgroundRemoverStudio() {
 
         <button
           type="button"
-          disabled
-          aria-disabled="true"
-          title="Image backgrounds coming soon"
-          className="inline-flex items-center gap-1 rounded-lg border border-dashed border-zinc-300 dark:border-zinc-700 px-2.5 py-1.5 text-zinc-400 opacity-60 cursor-not-allowed"
+          onClick={() => setBackdropMode("image")}
+          disabled={batchMode}
+          aria-pressed={backdropMode === "image"}
+          className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+            backdropMode === "image"
+              ? "border-violet-500 bg-violet-50 text-violet-700 dark:bg-violet-950/30 dark:text-violet-300"
+              : "border-zinc-200 dark:border-zinc-700 hover:bg-zinc-50 dark:hover:bg-zinc-800"
+          }`}
         >
-          Image (coming soon)
+          <Sparkles className="h-3.5 w-3.5" /> AI background
         </button>
       </div>
+
+      {backdropMode === "image" && !batchMode && (
+        <div className="space-y-2 rounded-xl border border-violet-200 bg-violet-50/70 p-3 dark:border-violet-900/60 dark:bg-violet-950/20">
+          <label htmlFor="ai-background-prompt" className="block text-xs font-semibold text-zinc-700 dark:text-zinc-200">
+            Describe your new background
+          </label>
+          <textarea
+            id="ai-background-prompt"
+            value={backgroundPrompt}
+            onChange={(event) => setBackgroundPrompt(event.target.value)}
+            maxLength={1000}
+            rows={2}
+            placeholder="Sunlit garden with soft flowers, shallow depth of field"
+            className="w-full resize-y rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm outline-none focus:border-violet-400 focus:ring-2 focus:ring-violet-400/20 dark:border-zinc-700 dark:bg-zinc-900"
+          />
+          <button
+            type="button"
+            onClick={() => void generateBackground()}
+            disabled={isGeneratingBackground || !resultUrl || (!isUnlimited && credits <= 0)}
+            className="inline-flex min-h-10 items-center justify-center gap-2 rounded-lg bg-violet-600 px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-violet-500 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {isGeneratingBackground ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
+            {isGeneratingBackground ? backgroundGenerationStage : generatedBackgroundUrl ? "Generate another" : "Generate AI background"}
+          </button>
+          {!resultUrl && <span className="ml-2 text-[11px] text-zinc-500">Remove the photo background first.</span>}
+        </div>
+      )}
     </div>
   );
 
@@ -1791,7 +2114,7 @@ export function BackgroundRemoverStudio() {
         </div>
 
         <div className="flex items-center gap-2">
-          <button type="button" onClick={() => { setBatchMode(true); setErrorMsg(null); }} disabled={isProcessing} className="inline-flex items-center gap-1.5 rounded-xl border border-violet-200 px-3.5 py-2 text-xs font-medium text-violet-700 transition-colors hover:bg-violet-50 disabled:opacity-50 dark:border-violet-900/60 dark:text-violet-300 dark:hover:bg-violet-950/40">
+          <button type="button" onClick={() => { if (backdropMode === "image") setBackdropMode("transparent"); setBatchMode(true); setErrorMsg(null); }} disabled={isProcessing} className="inline-flex items-center gap-1.5 rounded-xl border border-violet-200 px-3.5 py-2 text-xs font-medium text-violet-700 transition-colors hover:bg-violet-50 disabled:opacity-50 dark:border-violet-900/60 dark:text-violet-300 dark:hover:bg-violet-950/40">
             <Archive className="h-3.5 w-3.5" /> Batch mode
           </button>
           {file && <button type="button" onClick={resetAll} className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200 px-3.5 py-2 text-xs font-medium transition-colors hover:bg-zinc-100 dark:border-zinc-800 dark:hover:bg-zinc-900"><Trash2 className="h-3.5 w-3.5" />New Image</button>}
@@ -2006,6 +2329,7 @@ export function BackgroundRemoverStudio() {
                     beforeSrc={originalUrl}
                     afterSrc={resultUrl}
                     previewBgColor={backdropMode === "color" ? bgColor : null}
+                    previewBgImage={backdropMode === "image" ? generatedBackgroundUrl : null}
                     afterFilter={activeAfterFilter}
                   />
                 ) : (
@@ -2623,7 +2947,7 @@ export function BackgroundRemoverStudio() {
                           ) : (
                             <>
                               <Download className="h-4 w-4" />
-                              Download PNG (flat)
+                            {backdropMode === "image" ? "Download PNG with AI background" : "Download PNG (flat)"}
                             </>
                           )}
                         </button>
@@ -2652,7 +2976,7 @@ export function BackgroundRemoverStudio() {
                           );
                         })()}
 
-                        {(exportFormat === "webp" || exportFormat === "tiff") && (
+                        {(exportFormat === "webp" || (exportFormat === "tiff" && backdropMode !== "image")) && (
                           <button
                             type="button"
                             onClick={() => void handleDownload(exportFormat)}
@@ -2665,6 +2989,16 @@ export function BackgroundRemoverStudio() {
                         )}
                       </>
                     )}
+
+                    <button
+                      type="button"
+                      onClick={() => void handleSaveToLibrary()}
+                      disabled={isSavingAsset || assetSaved}
+                      className="w-full flex items-center justify-center gap-2 rounded-xl border border-violet-300 bg-violet-50 px-4 py-2.5 text-sm font-semibold text-violet-700 transition-colors hover:bg-violet-100 disabled:cursor-default disabled:opacity-70 dark:border-violet-800 dark:bg-violet-950/30 dark:text-violet-300 dark:hover:bg-violet-950/50"
+                    >
+                      {isSavingAsset ? <Loader2 className="h-4 w-4 animate-spin" /> : assetSaved ? <BookmarkCheck className="h-4 w-4" /> : <BookmarkPlus className="h-4 w-4" />}
+                      {isSavingAsset ? "Saving to library…" : assetSaved ? "Saved to library" : "Save to library"}
+                    </button>
 
                     <div className="space-y-1">
                       <button

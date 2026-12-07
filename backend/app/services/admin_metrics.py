@@ -169,6 +169,7 @@ def record_tool_error(tool_id: str, error_message: str) -> None:
 def get_admin_metrics() -> dict:
     settings = get_settings()
     total_users: int | None = None
+    credit_balances: dict[str, int] | None = None
     source = "runtime"
     tool_rows: dict[str, dict] = {
         tid: {
@@ -197,6 +198,13 @@ def get_admin_metrics() -> dict:
             sb = create_client(settings.supabase_url, settings.supabase_service_role_key)
             users_res = sb.table("profiles").select("id", count=CountMethod.exact).execute()
             total_users = users_res.count if users_res.count is not None else len(users_res.data or [])
+            credit_res = sb.table("admin_credit_metrics").select("*").single().execute()
+            credit_row = credit_res.data or {}
+            credit_balances = {
+                "remaining": int(credit_row.get("credits_remaining") or 0),
+                "users_at_zero": int(credit_row.get("users_at_zero") or 0),
+                "users_counted": int(credit_row.get("users_counted") or 0),
+            }
 
             jobs_res = sb.table("admin_tool_metrics").select("*").execute()
             for row in jobs_res.data or []:
@@ -228,6 +236,9 @@ def get_admin_metrics() -> dict:
     total_runs = sum(r["total_runs"] for r in tool_rows.values())
     total_errors = sum(r["error_count"] for r in tool_rows.values())
 
+    from app.services.bg_jobs import get_queue_metrics as get_removal_queue_metrics
+    from app.services.background_generation_jobs import get_queue_metrics as get_generation_queue_metrics
+
     return {
         "source": source,
         "total_users": total_users if total_users is not None else len(_RUNTIME_METRICS.used_emails),
@@ -236,4 +247,9 @@ def get_admin_metrics() -> dict:
         "tools": list(tool_rows.values()),
         "recent_errors": recent_errors,
         "recent_logins": list(_RUNTIME_METRICS.login_events),
+        "queue_depths": {
+            "background_removal": get_removal_queue_metrics(),
+            "background_generation": get_generation_queue_metrics(),
+        },
+        "credit_balances": credit_balances,
     }

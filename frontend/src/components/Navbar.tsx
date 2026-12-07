@@ -179,6 +179,12 @@ export function Navbar() {
               Live Studio
             </Link>
             <Link
+              href="/assets"
+              className={`text-sm font-medium transition-colors ${pathname === "/assets" ? "text-violet-600 dark:text-violet-400" : "text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100"}`}
+            >
+              Assets
+            </Link>
+            <Link
               href="/#pricing"
               className="text-sm font-medium text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100 transition-colors"
             >
@@ -305,6 +311,9 @@ export function Navbar() {
             <div className="border-t border-zinc-200 dark:border-zinc-800 pt-2.5 flex items-center gap-4 px-2 text-sm font-medium text-zinc-600 dark:text-zinc-400">
               <Link href="/#studio" onClick={() => setMobileOpen(false)}>
                 Live Studio
+              </Link>
+              <Link href="/assets" onClick={() => setMobileOpen(false)} className={pathname === "/assets" ? "text-violet-600 dark:text-violet-400" : ""}>
+                Assets
               </Link>
               <Link href="/#pricing" onClick={() => setMobileOpen(false)}>
                 Pricing

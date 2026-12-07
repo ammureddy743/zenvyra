@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import gc
+import logging
 import os
 from pathlib import Path
 from typing import Any, cast
@@ -11,11 +12,12 @@ from PIL import Image
 from PIL.Image import Image as PILImage
 
 _SESSIONS: dict[str, Any] = {}
+_logger = logging.getLogger("zenvyra.bg.models")
 _DEFAULT_MODEL_BY_TIER = {
     "quick": "u2netp",
     "balanced": "isnet-general-use",
     "portrait": "u2net_human_seg",
-    "pro": "isnet-general-use",
+    "pro": "birefnet-general",
     "ultra": "birefnet-general",
 }
 _default_tier = os.getenv("DEFAULT_BG_MODEL", "pro").strip().lower()
@@ -86,15 +88,34 @@ def segment(img: PILImage, model: str, max_side: int) -> np.ndarray:
     from rembg import remove
     from .runtime import timed
 
-    def run_model() -> np.ndarray:
+    def run_model(model_name: str) -> np.ndarray:
         work: PILImage = img.convert("RGB")
         if max(work.size) > max_side:
             work = work.copy()
             work.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
-        m = cast(PILImage, remove(work, session=_session(model), only_mask=True, post_process_mask=False))
+        m = cast(PILImage, remove(work, session=_session(model_name), only_mask=True, post_process_mask=False))
         m = m.convert("L")
         if m.size != img.size:
             m = m.resize(img.size, Image.Resampling.BICUBIC)
         return np.asarray(m, dtype=np.float32) / 255.0
 
-    return timed(f"model:{model}", run_model)
+    try:
+        return timed(f"model:{model}", lambda: run_model(model))
+    except Exception as exc:
+        message = str(exc).lower()
+        is_memory_error = isinstance(exc, MemoryError) or any(
+            marker in message
+            for marker in ("failed to allocate memory", "allocate memory for requested buffer", "out of memory", "bad_alloc")
+        )
+        fallback = {
+            "birefnet-general": "isnet-general-use",
+            "isnet-general-use": "u2netp",
+            "u2net_human_seg": "u2netp",
+        }.get(model)
+        if not is_memory_error or fallback is None:
+            raise
+
+        _logger.warning("Model %s ran out of memory; retrying this image with %s", model, fallback)
+        free(keep_primary=False)
+        gc.collect()
+        return timed(f"model:{fallback}:memory_fallback", lambda: run_model(fallback))
