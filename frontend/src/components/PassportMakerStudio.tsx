@@ -66,7 +66,7 @@ export function PassportMakerStudio() {
 
   useEffect(() => {
     const incoming = consumePendingFile();
-    if (incoming) handleSelectedFile(incoming);
+    if (incoming) handleSelectedFile(incoming.file);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
