@@ -4,7 +4,7 @@ import numpy as np
 from PIL import Image
 
 from .. import models
-from ..common import available_ram_gb, decontaminate, remove_specks, safe_step
+from ..common import available_ram_gb, decontaminate
 from .base import Engine, EngineOutput
 
 
@@ -36,6 +36,8 @@ class QuickEngine(Engine):
             except Exception as exc:
                 log.append(f"quick: person mask unavailable ({exc!r})")
         models.free()
-        alpha = safe_step("remove_specks", mask, lambda a: remove_specks(a, 0.02), 0.10, log)
+        # Preserve every model-detected detail in the fast path; connected
+        # component pruning can mistake small accessories or hair for specks.
+        alpha = mask
         rgb = decontaminate(rgb, alpha)
         return EngineOutput(rgb, alpha, model_name, log)

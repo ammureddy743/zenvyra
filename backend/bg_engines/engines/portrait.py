@@ -4,9 +4,9 @@ import numpy as np
 from PIL import Image
 
 from .. import models
-from ..common import (analyze, apply_consensus, available_ram_gb, clean_hair_wall_pockets,
-                      decontaminate, defringe_light_bg, keep_main_subject, refine_with_matting,
-                      remove_foreign_fringe, remove_specks, resize_f32, restore_thick_regions, safe_step)
+from ..common import (analyze, apply_consensus, available_ram_gb, clean_hair_wall_pockets, decontaminate,
+                      defringe_light_bg, keep_main_subject, refine_with_matting,
+                      resize_f32, restore_thick_regions, safe_step)
 from .base import Engine, EngineOutput
 
 
@@ -44,14 +44,18 @@ class PortraitEngine(Engine):
         stats = analyze(rgb_preview, mask_preview)
         log.append(f"analysis: {stats}")
         alpha = refine_with_matting(rgb, mask, work_side=512, tier=self.tier, log=log)
-        alpha = safe_step("consensus", alpha, lambda a: apply_consensus(a, mask_a, mask_b, mask, log), 0.65, log)
+        alpha = safe_step(
+            "consensus",
+            alpha,
+            lambda a: apply_consensus(a, mask_a, mask_b, mask, log, rgb=rgb),
+            0.65,
+            log,
+        )
         thick_safe = np.where((alpha > 0.35) | ((mask_b if mask_b is not None else mask) > 0.5), mask, mask_b if mask_b is not None else mask)
         alpha = restore_thick_regions(alpha, thick_safe, log)
-        alpha = safe_step("remove_specks", alpha, lambda a: remove_specks(a, 0.02), 0.10, log)
         alpha = safe_step("keep_main_subject", alpha, lambda a: keep_main_subject(a, rgb, 0.05, log), 0.35, log)
         alpha = clean_hair_wall_pockets(rgb, alpha, log)
         rgb, alpha = defringe_light_bg(rgb, alpha, stats, log, union_mask=mask)   # skips itself when not needed
-        alpha = safe_step("remove_foreign_fringe", alpha, lambda a: remove_foreign_fringe(rgb, a, thick_safe, log), 0.05, log)
         alpha = np.where(alpha < np.float32(0.02), np.float32(0.0), alpha).astype(np.float32)
         rgb = decontaminate(rgb, alpha)
         return EngineOutput(rgb, alpha, used, log)

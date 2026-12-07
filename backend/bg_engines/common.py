@@ -273,7 +273,7 @@ def _local_bg_map(rgb: np.ndarray, alpha: np.ndarray, fallback_luma: float) -> t
 
 # ----------------------------------------------------------------------------- colour cleanup
 @timed_stage("decontaminate")
-def decontaminate(rgb: np.ndarray, alpha: np.ndarray, strength: float = 0.85) -> np.ndarray:
+def decontaminate(rgb: np.ndarray, alpha: np.ndarray, strength: float = 0.6) -> np.ndarray:
     """Estimate uncontaminated foreground colour for every soft edge pixel."""
     rgb_f = np.asarray(rgb, dtype=np.float32)
     a = np.asarray(alpha, dtype=np.float32)
@@ -288,9 +288,8 @@ def decontaminate(rgb: np.ndarray, alpha: np.ndarray, strength: float = 0.85) ->
     nearest = rgb_f[core_idx[0], core_idx[1]]
     soft = (a > np.float32(0.01)) & (a < np.float32(0.97))
     fg = np.clip((rgb_f - (np.float32(1.0) - a[..., None]) * bg_rgb) / np.maximum(a[..., None], np.float32(0.05)), 0.0, 1.0)
-    # Honor the caller's decontamination strength. This is applied only to soft
-    # alpha pixels below; stronger correction removes colored backdrop spill
-    # that otherwise remains visible around hair and other fine edges.
+    # Honor the caller's strength while keeping the default gentle so edge
+    # cleanup does not wash out real hair, fabric, or other foreground color.
     w_base = (np.float32(np.clip(strength, 0.0, 1.0)) * (np.float32(1.0) - a)).astype(np.float32)
     # If fg remains wall-coloured, closer to bg than core, or carries light-wall luma spill, pull toward nearest core colour
     d_fg_bg = np.linalg.norm(fg - bg_rgb, axis=-1)
@@ -761,6 +760,7 @@ def keep_main_subject(alpha: np.ndarray, rgb: np.ndarray, min_rel_area: float = 
     s, size = small_side(alpha.shape, target=640)
     a = resize_f32(alpha, size)
     img = resize_f32(rgb, size)
+    face = _detect_face_ellipse(img, a)
     core = a > 0.5
     if not core.any():
         return alpha
@@ -779,6 +779,11 @@ def keep_main_subject(alpha: np.ndarray, rgb: np.ndarray, min_rel_area: float = 
     keep = ndi.binary_dilation(attached, iterations=n_it, mask=(a > 0.03)) | attached
     # Guard margin ensures smoothing at the mask edge never dims or blurs clean clothing/skin borders.
     safe_zone = ndi.binary_dilation(keep, iterations=3)
+    if face.any():
+        # Keep detected facial pixels even if the segmentation mask split them
+        # into a component smaller than the main body.
+        face_guard = ndi.binary_dilation(face, iterations=max(3, round(0.01 * min(a.shape))))
+        safe_zone |= face_guard
     full = resize_f32(ndi.gaussian_filter(safe_zone.astype(np.float32), 1.0), (alpha.shape[1], alpha.shape[0]))
     dropped = 1.0 - float(keep.sum()) / max(float(core.sum()), 1.0)
     if log is not None:
@@ -819,6 +824,14 @@ def remove_background_text(
     attach_mask = a > 0.45
     if rgb is not None:
         rgb_s = resize_f32(rgb, size)
+        # Skin can resemble a light wall, especially on small profile faces.
+        # Seed the face and a narrow safety margin as foreground before the
+        # background-text cleanup's wall-colour and connectivity checks.
+        face = _detect_face_ellipse(rgb_s, a)
+        if face.any():
+            face_guard = ndi.binary_dilation(face, iterations=max(2, round(0.006 * min(a.shape))))
+            main_cores |= face_guard
+            attach_mask |= face_guard
         bg_rgb_s, _ = _local_bg_map(rgb_s, a, 0.5)
         wall_gap = np.linalg.norm(rgb_s - bg_rgb_s, axis=-1) < 0.11
         attach_mask = attach_mask & ((~wall_gap) | main_cores)
@@ -943,11 +956,7 @@ def remove_foreign_fringe(
     colour_dist = np.linalg.norm(rgb_s - nearest_rgb, axis=-1)
 
     zone = (alpha_s > 0.03) & (dist_to_core >= 3) & ~core
-    # Model masks can be confidently wrong on small attached background scraps,
-    # so don't restrict this cleanup to low-alpha pixels. The distance-from-core,
-    # colour disagreement, component-size, and thick-region guards below keep
-    # genuine subject interiors and broad clothing/accessories intact.
-    foreign = zone & (colour_dist > 0.30) & (alpha_s < 0.995)
+    foreign = zone & (colour_dist > 0.30) & (alpha_s < 0.75)
     if not foreign.any():
         return alpha
 
@@ -985,6 +994,7 @@ def apply_consensus(
     mask_b: np.ndarray | None,
     union_alpha: np.ndarray,
     log: list[str] | None = None,
+    rgb: np.ndarray | None = None,
 ) -> np.ndarray:
     """Attenuate uncertain pixels where primary (A) and person (B) models disagree, protecting core and thick regions."""
     if mask_b is None:
@@ -1033,7 +1043,13 @@ def apply_consensus(
             if float((comp & portrait_envelope).sum()) >= 0.60 * float(comp.sum()):
                 clothing_from_a |= comp
 
-    protected = thick_person | clothing_from_a
+    face_protected = np.zeros_like(thick_person)
+    if rgb is not None:
+        rgb_m = resize_f32(rgb, (w, h)) if rgb.shape[:2] != (h, w) else rgb
+        face = _detect_face_ellipse(rgb_m, u_m)
+        if face.any():
+            face_protected = ndi.binary_dilation(face, iterations=max(2, round(0.008 * min(h, w))))
+    protected = thick_person | clothing_from_a | face_protected
     only_a_zone = (
         (a_m > 0.35)
         & (b_m < 0.45)

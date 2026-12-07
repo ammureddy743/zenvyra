@@ -5,15 +5,14 @@ from PIL import Image
 
 from .. import models
 from ..common import (analyze, apply_consensus, available_ram_gb, clean_hair_wall_pockets,
-                      decontaminate, defringe_light_bg, keep_main_subject, refine_with_matting,
-                      remove_foreign_fringe, remove_specks, restore_thick_regions, safe_step)
+                      decontaminate, defringe_light_bg, keep_main_subject,
+                      refine_with_matting, restore_thick_regions, safe_step)
 from .base import Engine, EngineOutput
 from ..runtime import timed
 
 
 class ProEngine(Engine):
-    """Best all-round. TWO models (general + person) are merged so large details (white hat/dress)
-    are never lost, then matting + consensus + guarded cleanup."""
+    """Best all-round. Merge general and person masks, refine edges, and preserve foreground details."""
 
     tier = "pro"
     label = "Pro Quality (Recommended)"
@@ -59,14 +58,20 @@ class ProEngine(Engine):
         stats = analyze(resize_f32(rgb, preview_size), resize_f32(union, preview_size))
         log.append(f"analysis: {stats}")
         alpha = refine_with_matting(rgb, union, work_side=self.matting_side, tier=self.tier, log=log)
-        alpha = safe_step("consensus", alpha, lambda a: apply_consensus(a, mask_a, mask_b, union, log), 0.65, log)
+        alpha = safe_step(
+            "consensus",
+            alpha,
+            lambda a: apply_consensus(a, mask_a, mask_b, union, log, rgb=rgb),
+            0.65,
+            log,
+        )
         thick_safe = np.where((alpha > 0.35) | ((mask_b if mask_b is not None else union) > 0.5), union, mask_b if mask_b is not None else union)
-        alpha = restore_thick_regions(alpha, thick_safe, log)     # hat / white dress safety net without restoring BG props
-        alpha = safe_step("remove_specks", alpha, lambda a: remove_specks(a, 0.02), 0.10, log)
+        alpha = restore_thick_regions(alpha, thick_safe, log)     # preserve clothing and other solid foreground details
+        # Remove detached background regions while retaining details connected
+        # to the main subject and a soft guard around its silhouette.
         alpha = safe_step("keep_main_subject", alpha, lambda a: keep_main_subject(a, rgb, 0.05, log), 0.35, log)
         alpha = clean_hair_wall_pockets(rgb, alpha, log)
         rgb, alpha = defringe_light_bg(rgb, alpha, stats, log, union_mask=union)
-        alpha = safe_step("remove_foreign_fringe", alpha, lambda a: remove_foreign_fringe(rgb, a, thick_safe, log), 0.05, log)
         alpha = np.where(alpha < np.float32(0.02), np.float32(0.0), alpha).astype(np.float32)
         rgb = decontaminate(rgb, alpha)
         return EngineOutput(rgb, alpha, used, log)
