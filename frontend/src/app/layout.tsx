@@ -20,6 +20,9 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
+  metadataBase: new URL(
+    process.env.NEXT_PUBLIC_SITE_URL || "https://zenvyra-sage.vercel.app"
+  ),
   title: "Zenvyra | Photo & Video Editing Studio",
   description:
     "Edit photos, trim and crop videos, restore images, and create with AI in one browser-based creative studio.",
