@@ -271,6 +271,54 @@ def _local_bg_map(rgb: np.ndarray, alpha: np.ndarray, fallback_luma: float) -> t
     return bg_rgb, luma(bg_rgb)
 
 
+def _eroded_bg_map(
+    rgb: np.ndarray,
+    bg_raw: np.ndarray,
+    fallback_border: bool = False,
+    global_dist: float | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Estimate smooth local background RGB from eroded sure-background pixels."""
+    if not bg_raw.any():
+        if not fallback_border:
+            raise ValueError("bg_raw cannot be empty without fallback_border")
+        bg = np.zeros(bg_raw.shape, dtype=bool)
+        bg[0, :] = True
+        bg[-1, :] = True
+        bg[:, 0] = True
+        bg[:, -1] = True
+    else:
+        bg_er = ndi.binary_erosion(bg_raw, iterations=3)
+        bg = bg_er if bg_er.any() else bg_raw
+    dist_bg, bg_idx = cast(
+        tuple[np.ndarray, np.ndarray],
+        ndi.distance_transform_edt(~bg, return_distances=True, return_indices=True),
+    )
+    b_raw = rgb[bg_idx[0], bg_idx[1]].astype(np.float32)
+    if global_dist is not None and (dist_bg > global_dist).any() and (bg_vals := rgb[bg]).size > 0:
+        global_b = np.median(bg_vals, axis=0).astype(np.float32)
+        b_raw = np.where((dist_bg > global_dist)[..., None], global_b[None, None, :], b_raw).astype(np.float32)
+    B = np.stack([ndi.gaussian_filter(b_raw[..., c], sigma=8.0) for c in range(3)], axis=-1).astype(np.float32)
+    return B, dist_bg
+
+
+def _nearest_region_rgb(rgb: np.ndarray, region: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return normalized-blurred nearest RGB inside `region` and Euclidean distance from it."""
+    reg_f = region.astype(np.float32)
+    reg_w = ndi.gaussian_filter(reg_f, sigma=2.0)
+    rgb_blur = np.stack(
+        [
+            ndi.gaussian_filter(rgb[..., c] * reg_f, sigma=2.0) / np.maximum(reg_w, np.float32(1e-6))
+            for c in range(3)
+        ],
+        axis=-1,
+    ).astype(np.float32)
+    dist_reg, reg_idx = cast(
+        tuple[np.ndarray, np.ndarray],
+        ndi.distance_transform_edt(~region, return_distances=True, return_indices=True),
+    )
+    return np.clip(rgb_blur[reg_idx[0], reg_idx[1]], np.float32(0.0), np.float32(1.0)).astype(np.float32), dist_reg
+
+
 # ----------------------------------------------------------------------------- colour cleanup
 @timed_stage("decontaminate")
 def decontaminate(rgb: np.ndarray, alpha: np.ndarray, strength: float = 0.6) -> np.ndarray:
@@ -281,11 +329,7 @@ def decontaminate(rgb: np.ndarray, alpha: np.ndarray, strength: float = 0.6) -> 
     core = ndi.binary_erosion(a >= np.float32(0.97), iterations=3)
     if not bg_raw.any() or not core.any():
         return rgb_f
-    bg_er = ndi.binary_erosion(bg_raw, iterations=3)
-    bg = bg_er if bg_er.any() else bg_raw
-    bg_idx = cast(np.ndarray, ndi.distance_transform_edt(~bg, return_distances=False, return_indices=True))
-    bg_rgb = rgb_f[bg_idx[0], bg_idx[1]]
-    bg_rgb = np.stack([ndi.gaussian_filter(bg_rgb[..., c], sigma=8.0) for c in range(3)], axis=-1).astype(np.float32)
+    bg_rgb, _ = _eroded_bg_map(rgb_f, bg_raw)
     core_idx = cast(np.ndarray, ndi.distance_transform_edt(~core, return_distances=False, return_indices=True))
     nearest = rgb_f[core_idx[0], core_idx[1]]
     ch_rgb = chroma(rgb_f)
@@ -406,44 +450,15 @@ def defringe_light_bg(
         return rgb_f, alpha_f
 
     # 3. B: local background colour (eroded away from hair/edge shadows, fallback to border)
-    bg_raw = alpha_w < np.float32(0.02)
-    if not bg_raw.any():
-        bg = np.zeros_like(soft)
-        bg[0, :] = True
-        bg[-1, :] = True
-        bg[:, 0] = True
-        bg[:, -1] = True
-    else:
-        bg_er = ndi.binary_erosion(bg_raw, iterations=3)
-        bg = bg_er if bg_er.any() else bg_raw
-    dist_bg, bg_idx = cast(
-        tuple[np.ndarray, np.ndarray],
-        ndi.distance_transform_edt(~bg, return_distances=True, return_indices=True),
+    B, _ = _eroded_bg_map(
+        rgb_w,
+        alpha_w < np.float32(0.02),
+        fallback_border=True,
+        global_dist=48.0,
     )
-    b_raw = rgb_w[bg_idx[0], bg_idx[1]].astype(np.float32)
-    if (dist_bg > 48.0).any() and (bg_w_vals := rgb_w[bg]).size > 0:
-        global_b = np.median(bg_w_vals, axis=0).astype(np.float32)
-        b_raw = np.where((dist_bg > 48.0)[..., None], global_b[None, None, :], b_raw).astype(np.float32)
-    B = np.stack(
-        [ndi.gaussian_filter(b_raw[..., c], sigma=8.0) for c in range(3)],
-        axis=-1,
-    ).astype(np.float32)
 
     # 4. F: nearest core colour, blurred sigma 2 inside core (normalized convolution prevents wall bleed)
-    core_f = core.astype(np.float32)
-    core_w = ndi.gaussian_filter(core_f, sigma=2.0)
-    rgb_core_blur = np.stack(
-        [
-            ndi.gaussian_filter(rgb_w[..., c] * core_f, sigma=2.0) / np.maximum(core_w, np.float32(1e-6))
-            for c in range(3)
-        ],
-        axis=-1,
-    ).astype(np.float32)
-    dist_core, core_idx = cast(
-        tuple[np.ndarray, np.ndarray],
-        ndi.distance_transform_edt(~core, return_distances=True, return_indices=True),
-    )
-    F = np.clip(rgb_core_blur[core_idx[0], core_idx[1]], np.float32(0.0), np.float32(1.0)).astype(np.float32)
+    F, dist_core = _nearest_region_rgb(rgb_w, core)
 
     # Prevent chromatic core accents (e.g. hair flowers/jewelry) from bleeding onto neutral hair haze
     ch = chroma(rgb_w).astype(np.float32)
@@ -451,25 +466,13 @@ def defringe_light_bg(
     lum_B = luma(B).astype(np.float32)
     core_neut = core & (ch < np.float32(0.16))
     dark_core_neut = core_neut & (lum_w < np.float32(0.28))
-    if int(dark_core_neut.sum()) >= 25:
-        cn_src = np.where(lum_B > np.float32(0.50), dark_core_neut, core_neut)
-    else:
-        cn_src = core_neut
+    cn_src = (
+        np.where(lum_B > np.float32(0.50), dark_core_neut, core_neut)
+        if int(dark_core_neut.sum()) >= 25
+        else core_neut
+    )
     if int(cn_src.sum()) >= 25:
-        cn_f = cn_src.astype(np.float32)
-        cn_w = ndi.gaussian_filter(cn_f, sigma=2.0)
-        rgb_cn_blur = np.stack(
-            [
-                ndi.gaussian_filter(rgb_w[..., c] * cn_f, sigma=2.0) / np.maximum(cn_w, np.float32(1e-6))
-                for c in range(3)
-            ],
-            axis=-1,
-        ).astype(np.float32)
-        _, cn_idx = cast(
-            tuple[np.ndarray, np.ndarray],
-            ndi.distance_transform_edt(~cn_src, return_distances=True, return_indices=True),
-        )
-        F_neut = np.clip(rgb_cn_blur[cn_idx[0], cn_idx[1]], np.float32(0.0), np.float32(1.0)).astype(np.float32)
+        F_neut, _ = _nearest_region_rgb(rgb_w, cn_src)
         ch_F = chroma(F).astype(np.float32)
         d_fn_b = np.linalg.norm(F_neut - B, axis=-1).astype(np.float32)
         use_neut = (
@@ -683,14 +686,7 @@ def clean_hair_wall_pockets(
     if not hair_zone.any():
         return alpha_f
 
-    bg_er = ndi.binary_erosion(bg, iterations=3)
-    bg_clean = bg_er if bg_er.any() else bg
-    dist_bg, bidx = cast(
-        tuple[np.ndarray, np.ndarray],
-        ndi.distance_transform_edt(~bg_clean, return_distances=True, return_indices=True),
-    )
-    b_raw = rgb_w[bidx[0], bidx[1]].astype(np.float32)
-    B = np.stack([ndi.gaussian_filter(b_raw[..., c], sigma=8.0) for c in range(3)], axis=-1).astype(np.float32)
+    B, dist_bg = _eroded_bg_map(rgb_w, bg)
     d_pix = np.linalg.norm(rgb_w - B, axis=-1).astype(np.float32)
 
     lum_rgb = luma(rgb_w).astype(np.float32)
@@ -698,22 +694,7 @@ def clean_hair_wall_pockets(
     hair_core = core & hair_zone & (ch_rgb < np.float32(0.25)) & (d_pix >= np.float32(0.35))
     if not hair_core.any():
         return alpha_f
-    dist_hair = cast(np.ndarray, ndi.distance_transform_edt(~hair_core, return_distances=True, return_indices=False))
-
-    hc_f = hair_core.astype(np.float32)
-    hc_w = ndi.gaussian_filter(hc_f, sigma=2.0)
-    rgb_hc_blur = np.stack(
-        [
-            ndi.gaussian_filter(rgb_w[..., c] * hc_f, sigma=2.0) / np.maximum(hc_w, np.float32(1e-6))
-            for c in range(3)
-        ],
-        axis=-1,
-    ).astype(np.float32)
-    _, hc_idx = cast(
-        tuple[np.ndarray, np.ndarray],
-        ndi.distance_transform_edt(~hair_core, return_distances=True, return_indices=True),
-    )
-    F_hc = np.clip(rgb_hc_blur[hc_idx[0], hc_idx[1]], np.float32(0.0), np.float32(1.0)).astype(np.float32)
+    F_hc, dist_hair = _nearest_region_rgb(rgb_w, hair_core)
     d_hair_bg = np.linalg.norm(F_hc - B, axis=-1).astype(np.float32)
 
     r_wh = max(4, round(0.015 * min(h_s, w_s)))

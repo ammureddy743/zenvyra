@@ -280,6 +280,32 @@ def test_clean_hair_wall_pockets_preserves_white_hat_and_warm_flowers() -> None:
     np.testing.assert_array_equal(out_alpha[flowers], alpha[flowers])
 
 
+def test_defringe_prevents_chromatic_flower_bleed_into_neutral_hair() -> None:
+    h, w = 240, 240
+    yy, xx = np.mgrid[:h, :w]
+    hair = ((xx - 120) ** 2 + (yy - 120) ** 2) <= 55 ** 2
+    flowers = ((xx - 82) ** 2 + (yy - 115) ** 2) <= 12 ** 2
+    halo = (np.sqrt((xx - 120) ** 2 + (yy - 120) ** 2) > 55.0) & (
+        np.sqrt((xx - 120) ** 2 + (yy - 120) ** 2) <= 60.0
+    ) & (xx < 95)
+
+    rgb = np.full((h, w, 3), (0.82, 0.82, 0.82), dtype=np.float32)
+    rgb[hair] = (0.14, 0.14, 0.14)
+    rgb[flowers] = (0.94, 0.82, 0.12)
+    rgb[halo] = (0.64, 0.64, 0.64)
+
+    alpha = np.zeros((h, w), dtype=np.float32)
+    alpha[hair | flowers] = 1.0
+    alpha[halo] = 0.55
+
+    rgb_out, alpha_out = defringe_light_bg(rgb, alpha, None, [], passes=2)
+    rgb_out = decontaminate(rgb_out, alpha_out)
+
+    np.testing.assert_array_equal(rgb_out[flowers], rgb[flowers])
+    assert float(alpha_out[halo].mean()) < 0.35
+    assert float((rgb_out[halo].max(axis=-1) - rgb_out[halo].min(axis=-1)).mean()) < 0.08
+
+
 # 12. Golden saree portrait: halo_black < 0.10, halo_white < 0.10, area change < 1.5%
 def test_12_golden_saree_hair_halo_and_area(monkeypatch: pytest.MonkeyPatch) -> None:
     assert GOLDEN_SAREE_HAIR.exists(), f"Missing golden test asset: {GOLDEN_SAREE_HAIR}"
