@@ -79,14 +79,14 @@ export default function HomePage() {
           <div className="mx-auto max-w-4xl text-center">
             <div className="mb-6 inline-flex items-center gap-2 rounded-full border border-white/15 bg-white/[0.06] px-4 py-2 text-xs font-medium text-zinc-200 shadow-lg shadow-black/10 backdrop-blur">
               <Sparkles className="h-3.5 w-3.5 text-fuchsia-300" />
-              Your creative studio, powered by AI
+              Zenvyra · AI Photo &amp; Video Editing Studio
             </div>
             <h1 className="text-4xl font-semibold leading-[1.04] tracking-[-0.045em] sm:text-6xl lg:text-[5.25rem]">
-              Make every image
+              Zenvyra makes every image
               <span className="block bg-gradient-to-r from-violet-300 via-fuchsia-200 to-cyan-200 bg-clip-text text-transparent">more than it was.</span>
             </h1>
             <p className="mx-auto mt-6 max-w-2xl text-base leading-relaxed text-zinc-300 sm:text-lg">
-              Edit photos, trim videos, restore old images, and create with AI in one clear workspace. Start with a prompt or choose a studio.
+              Zenvyra is a browser-based AI creative workspace for background removal, object removal, image upscaling, old photo restoration, passport photo creation, and video editing—no login required to explore tools.
             </p>
             <div className="mx-auto mt-8 max-w-3xl text-left">
               <PromptCommandBar />

@@ -36,8 +36,8 @@ export const metadata: Metadata = {
       "Edit photos, trim and crop videos, restore images, and create with AI in one browser-based creative studio.",
     images: ["/assets/og-banner.svg"],
   },
-  verification: process.env.NEXT_PUBLIC_GOOGLE_SITE_VERIFICATION
-    ? { google: process.env.NEXT_PUBLIC_GOOGLE_SITE_VERIFICATION }
+  verification: process.env.NEXT_PUBLIC_GOOGLE_SITE_VERIFICATION?.trim()
+    ? { google: process.env.NEXT_PUBLIC_GOOGLE_SITE_VERIFICATION.trim() }
     : undefined,
 };
 
