@@ -277,15 +277,28 @@ def decontaminate(rgb: np.ndarray, alpha: np.ndarray, strength: float = 0.6) -> 
     """Estimate uncontaminated foreground colour for every soft edge pixel."""
     rgb_f = np.asarray(rgb, dtype=np.float32)
     a = np.asarray(alpha, dtype=np.float32)
-    bg = a < np.float32(0.02)
+    bg_raw = a < np.float32(0.02)
     core = ndi.binary_erosion(a >= np.float32(0.97), iterations=3)
-    if not bg.any() or not core.any():
+    if not bg_raw.any() or not core.any():
         return rgb_f
+    bg_er = ndi.binary_erosion(bg_raw, iterations=3)
+    bg = bg_er if bg_er.any() else bg_raw
     bg_idx = cast(np.ndarray, ndi.distance_transform_edt(~bg, return_distances=False, return_indices=True))
     bg_rgb = rgb_f[bg_idx[0], bg_idx[1]]
     bg_rgb = np.stack([ndi.gaussian_filter(bg_rgb[..., c], sigma=8.0) for c in range(3)], axis=-1).astype(np.float32)
     core_idx = cast(np.ndarray, ndi.distance_transform_edt(~core, return_distances=False, return_indices=True))
     nearest = rgb_f[core_idx[0], core_idx[1]]
+    ch_rgb = chroma(rgb_f)
+    ch_near = chroma(nearest)
+    if (ch_rgb < np.float32(0.12)).any() and (ch_near > np.float32(0.20)).any():
+        core_neut = core & (ch_rgb < np.float32(0.16))
+        dark_neut = core_neut & (luma(rgb_f) < np.float32(0.28))
+        neut_src = dark_neut if (int(dark_neut.sum()) >= 25 and float(luma(bg_rgb).mean()) > 0.50) else core_neut
+        if int(neut_src.sum()) >= 25:
+            n_idx = cast(np.ndarray, ndi.distance_transform_edt(~neut_src, return_distances=False, return_indices=True))
+            nearest_neut = rgb_f[n_idx[0], n_idx[1]]
+            use_neut = (ch_rgb < np.float32(0.12)) & (ch_near > np.float32(0.20))
+            nearest = np.where(use_neut[..., None], nearest_neut, nearest)
     soft = (a > np.float32(0.01)) & (a < np.float32(0.97))
     fg = np.clip((rgb_f - (np.float32(1.0) - a[..., None]) * bg_rgb) / np.maximum(a[..., None], np.float32(0.05)), 0.0, 1.0)
     # Honor the caller's strength while keeping the default gentle so edge
@@ -392,14 +405,17 @@ def defringe_light_bg(
             log.append(msg)
         return rgb_f, alpha_f
 
-    # 3. B: local background colour (nearest alpha < 0.02 within 48 px / border fallback, gaussian sigma 8)
-    bg = alpha_w < np.float32(0.02)
-    if not bg.any():
+    # 3. B: local background colour (eroded away from hair/edge shadows, fallback to border)
+    bg_raw = alpha_w < np.float32(0.02)
+    if not bg_raw.any():
         bg = np.zeros_like(soft)
         bg[0, :] = True
         bg[-1, :] = True
         bg[:, 0] = True
         bg[:, -1] = True
+    else:
+        bg_er = ndi.binary_erosion(bg_raw, iterations=3)
+        bg = bg_er if bg_er.any() else bg_raw
     dist_bg, bg_idx = cast(
         tuple[np.ndarray, np.ndarray],
         ndi.distance_transform_edt(~bg, return_distances=True, return_indices=True),
@@ -429,6 +445,40 @@ def defringe_light_bg(
     )
     F = np.clip(rgb_core_blur[core_idx[0], core_idx[1]], np.float32(0.0), np.float32(1.0)).astype(np.float32)
 
+    # Prevent chromatic core accents (e.g. hair flowers/jewelry) from bleeding onto neutral hair haze
+    ch = chroma(rgb_w).astype(np.float32)
+    lum_w = luma(rgb_w).astype(np.float32)
+    lum_B = luma(B).astype(np.float32)
+    core_neut = core & (ch < np.float32(0.16))
+    dark_core_neut = core_neut & (lum_w < np.float32(0.28))
+    if int(dark_core_neut.sum()) >= 25:
+        cn_src = np.where(lum_B > np.float32(0.50), dark_core_neut, core_neut)
+    else:
+        cn_src = core_neut
+    if int(cn_src.sum()) >= 25:
+        cn_f = cn_src.astype(np.float32)
+        cn_w = ndi.gaussian_filter(cn_f, sigma=2.0)
+        rgb_cn_blur = np.stack(
+            [
+                ndi.gaussian_filter(rgb_w[..., c] * cn_f, sigma=2.0) / np.maximum(cn_w, np.float32(1e-6))
+                for c in range(3)
+            ],
+            axis=-1,
+        ).astype(np.float32)
+        _, cn_idx = cast(
+            tuple[np.ndarray, np.ndarray],
+            ndi.distance_transform_edt(~cn_src, return_distances=True, return_indices=True),
+        )
+        F_neut = np.clip(rgb_cn_blur[cn_idx[0], cn_idx[1]], np.float32(0.0), np.float32(1.0)).astype(np.float32)
+        ch_F = chroma(F).astype(np.float32)
+        d_fn_b = np.linalg.norm(F_neut - B, axis=-1).astype(np.float32)
+        use_neut = (
+            (ch < np.float32(0.12))
+            & ((ch_F > np.float32(0.18)) | ((lum_B > np.float32(0.50)) & (luma(F) > lum_w + np.float32(0.02))))
+            & (d_fn_b >= np.float32(0.20))
+        )
+        F = np.where(use_neut[..., None], F_neut, F).astype(np.float32)
+
     # 6. Protections: thick_union, face_ellipse, colourful foreground details near F
     r_thick = max(2, round(0.015 * min(h_s, w_s)))
     u_fg = u_src > np.float32(0.8)
@@ -438,7 +488,11 @@ def defringe_light_bg(
         <= np.float32(r_thick)
     ) & u_fg & (alpha_w >= np.float32(0.75))
     face_ellipse = _detect_face_ellipse(rgb_w, alpha_w)
-    ch = chroma(rgb_w).astype(np.float32)
+    hair_zone_df, face_prot_df = _detect_hair_zones(rgb_w, alpha_w > np.float32(0.5))
+    # Do not let thick_union shield semi-opaque (<0.96) neutral grey hair-haze pockets
+    thick_union = thick_union & ~(
+        hair_zone_df & (~face_prot_df) & (alpha_w < np.float32(0.96)) & (ch < np.float32(0.12)) & (lum_w < np.float32(0.72))
+    )
     d_IF = np.linalg.norm(rgb_w - F, axis=-1).astype(np.float32)
     protected = thick_union | face_ellipse | ((ch > np.float32(0.25)) & (d_IF < np.float32(0.12)))
 
@@ -629,9 +683,11 @@ def clean_hair_wall_pockets(
     if not hair_zone.any():
         return alpha_f
 
+    bg_er = ndi.binary_erosion(bg, iterations=3)
+    bg_clean = bg_er if bg_er.any() else bg
     dist_bg, bidx = cast(
         tuple[np.ndarray, np.ndarray],
-        ndi.distance_transform_edt(~bg, return_distances=True, return_indices=True),
+        ndi.distance_transform_edt(~bg_clean, return_distances=True, return_indices=True),
     )
     b_raw = rgb_w[bidx[0], bidx[1]].astype(np.float32)
     B = np.stack([ndi.gaussian_filter(b_raw[..., c], sigma=8.0) for c in range(3)], axis=-1).astype(np.float32)
@@ -643,6 +699,22 @@ def clean_hair_wall_pockets(
     if not hair_core.any():
         return alpha_f
     dist_hair = cast(np.ndarray, ndi.distance_transform_edt(~hair_core, return_distances=True, return_indices=False))
+
+    hc_f = hair_core.astype(np.float32)
+    hc_w = ndi.gaussian_filter(hc_f, sigma=2.0)
+    rgb_hc_blur = np.stack(
+        [
+            ndi.gaussian_filter(rgb_w[..., c] * hc_f, sigma=2.0) / np.maximum(hc_w, np.float32(1e-6))
+            for c in range(3)
+        ],
+        axis=-1,
+    ).astype(np.float32)
+    _, hc_idx = cast(
+        tuple[np.ndarray, np.ndarray],
+        ndi.distance_transform_edt(~hair_core, return_distances=True, return_indices=True),
+    )
+    F_hc = np.clip(rgb_hc_blur[hc_idx[0], hc_idx[1]], np.float32(0.0), np.float32(1.0)).astype(np.float32)
+    d_hair_bg = np.linalg.norm(F_hc - B, axis=-1).astype(np.float32)
 
     r_wh = max(4, round(0.015 * min(h_s, w_s)))
     wh_bin = (alpha_w > np.float32(0.78)) & (lum_rgb > np.float32(0.75)) & (ch_rgb < np.float32(0.18))
@@ -656,17 +728,19 @@ def clean_hair_wall_pockets(
     B_c = B - B.mean(axis=-1, keepdims=True)
     hue_diff = np.linalg.norm(rgb_c - B_c, axis=-1).astype(np.float32)
 
+    wall_lim = np.maximum(np.float32(0.48), np.minimum(np.float32(0.66), np.float32(0.58) * d_hair_bg))
+    sure_lim = np.maximum(np.float32(0.26), np.minimum(np.float32(0.42), np.float32(0.38) * d_hair_bg))
     wall_zone = (
         hair_zone
         & (alpha_w > np.float32(0.03))
-        & (dist_hair <= np.float32(36.0))
-        & (dist_bg <= np.float32(45.0))
+        & (dist_hair <= np.float32(40.0))
+        & (dist_bg <= np.float32(48.0))
         & (~face_prot)
         & (~thick_white)
-        & (d_pix < np.float32(0.48))
+        & (d_pix < wall_lim)
         & (hue_diff < np.float32(0.18))
     )
-    sure_wall = wall_zone & (d_pix < np.float32(0.26))
+    sure_wall = wall_zone & (d_pix < sure_lim)
     if int(wall_zone.sum()) < 25 or not sure_wall.any():
         return alpha_f
 

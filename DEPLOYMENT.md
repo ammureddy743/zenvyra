@@ -29,6 +29,11 @@ This guide covers deploying the three parts of **Zenvyra**:
 3. Set **Root Directory** to `backend`.
 4. Set **Runtime** to **Docker** (uses `backend/Dockerfile`).
 5. Choose an instance with at least **2 GB–4 GB RAM** (BiRefNet / IS-Net ONNX models require ~1.5–2.5 GB RAM).
+   Keep the backend at one instance while its job queues are in-memory. Scaling it
+   across multiple instances can send status/result requests to a process that
+   never received the job; `render.yaml` pins manually scaled deployments to one.
+   The 300-second shutdown window also gives active jobs time to finish during a
+   planned restart when possible.
 6. Add environment variables:
    - `ALLOWED_ORIGINS=https://your-vercel-domain.vercel.app`
    - `MAX_UPLOAD_MB=20`

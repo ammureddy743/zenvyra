@@ -2,6 +2,10 @@ services:
   - type: web
     name: zenvyra-api
     runtime: docker
+    # Background-removal and upscale jobs are held in process memory. Keep one
+    # instance so follow-up status/result requests reach the worker that accepted them.
+    numInstances: 1
+    maxShutdownDelaySeconds: 300
     rootDir: backend
     dockerfilePath: ./Dockerfile
     healthCheckPath: /health
