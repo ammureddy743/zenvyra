@@ -791,7 +791,7 @@ export function BackgroundRemoverStudio() {
 
           if (statusResponse.status === 404) {
             throw new Error(
-              "The Studio job is no longer available on the AI server. The server may have restarted or the backend may be running more than one instance. Your previous cutout is still shown; click Remove Background to retry. Keep the backend at one instance while jobs are stored in memory."
+              "The background-removal job is no longer available on the AI server. The server may have restarted during processing or the backend may be running more than one instance. Check the Cloud Run logs for memory-limit errors, then retry. Keep the backend at one instance while jobs are stored in memory."
             );
           }
           if (!statusResponse.ok) {
