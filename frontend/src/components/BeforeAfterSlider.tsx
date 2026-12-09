@@ -32,7 +32,9 @@ export function BeforeAfterSlider({
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [isPanning, setIsPanning] = useState(false);
-  const [surface, setSurface] = useState<PreviewSurface>("checker");
+  // A solid preview surface avoids making transparency look like a gray/white halo.
+  // Users can still switch to the checkerboard when inspecting alpha edges.
+  const [surface, setSurface] = useState<PreviewSurface>("black");
   const panStartRef = useRef({ x: 0, y: 0, panX: 0, panY: 0 });
 
   const updateSliderFromClientX = useCallback((clientX: number) => {

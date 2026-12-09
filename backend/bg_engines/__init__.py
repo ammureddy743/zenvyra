@@ -35,6 +35,7 @@ from .common import (
     free_memory,
     refine_alpha_guided_strips,
     remove_background_text,
+    remove_foreign_fringe,
     resize_f32,
     safe_step,
     score_result,
@@ -399,11 +400,21 @@ def process_background_removal(
             rw = e_out.alpha
             if STAGE_BY_ID[t_id]["features"]["hair_detail"] and r_mask is not None:
                 rw = blend_hair_detail(r_mask, rw, hair_detail)
-            return safe_step(
+            rw = safe_step(
                 "remove_bg_text",
                 rw,
                 lambda a: remove_background_text(a, e_out.log, rgb=e_out.rgb),
                 0.45,
+                e_out.log,
+            )
+            # Clear small, soft foreground-colored scraps that segmentation can
+            # mistake for subject. The cleanup protects solid regions and faces,
+            # so hair and clothing cores remain intact.
+            return safe_step(
+                "remove_foreign_fringe",
+                rw,
+                lambda a: remove_foreign_fringe(e_out.rgb, a, r_mask, e_out.log),
+                0.20,
                 e_out.log,
             )
 

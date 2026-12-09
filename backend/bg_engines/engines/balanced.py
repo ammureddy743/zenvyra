@@ -4,8 +4,10 @@ import numpy as np
 from PIL import Image
 
 from .. import models
-from ..common import (clean_hair_wall_pockets, decontaminate,
-                      defringe_light_bg, keep_main_subject, refine_with_matting, safe_step)
+from ..common import (apply_consensus, available_ram_gb, clean_hair_wall_pockets,
+                      decontaminate, defringe_light_bg, keep_main_subject,
+                      refine_with_matting, restore_thick_regions, safe_step,
+                      union_near_base_mask)
 from .base import Engine, EngineOutput
 
 
@@ -19,14 +21,42 @@ class BalancedEngine(Engine):
     def run(self, img: Image.Image) -> EngineOutput:
         log: list[str] = []
         rgb = np.asarray(img.convert("RGB"), dtype=np.float32) / 255.0
-        mask = models.segment(img, "isnet-general-use", 1024)
+        mask_a = models.segment(img, "isnet-general-use", 1024)
+        mask = mask_a
+        mask_b: np.ndarray | None = None
         used = "isnet-general-use"
-        # Keep Standard on the general segmentation mask. Unioning a separate
-        # person mask is recall-biased: it can reintroduce nearby background
-        # (chairs, scenery, and floor) around otherwise clean subject edges.
-        # Portrait/Studio remain available when human-specific detail matters.
+        # Use a person mask only as a second opinion. A raw union can retain
+        # nearby scenery; consensus below removes disagreements while restoring
+        # solid hair, skin, and clothing details.
+        if available_ram_gb() >= 1.5:
+            try:
+                candidate = models.segment(img, "u2net_human_seg", 640)
+                area_a = float((mask_a > 0.5).mean())
+                area_b = float((candidate > 0.5).mean())
+                if area_a > 0 and area_b >= 0.02 and 0.15 * area_a <= area_b <= 2.5 * area_a:
+                    mask_b = candidate
+                    mask = union_near_base_mask(mask_a, candidate)
+                    used += "+u2net_human_seg"
+                else:
+                    log.append(f"balanced: skipped person mask (areas A={area_a:.2f} B={area_b:.2f})")
+            except Exception as exc:
+                log.append(f"balanced: person mask unavailable ({exc!r})")
         models.free()
         alpha = refine_with_matting(rgb, mask, work_side=512, tier=self.tier, log=log)
+        alpha = safe_step(
+            "consensus",
+            alpha,
+            lambda a: apply_consensus(a, mask_a, mask_b, mask, log, rgb=rgb),
+            0.65,
+            log,
+        )
+        detail_mask = mask_b if mask_b is not None else mask
+        thick_safe = np.where(
+            (alpha > 0.35) | (detail_mask > 0.5),
+            mask,
+            mask_a,
+        )
+        alpha = restore_thick_regions(alpha, thick_safe, log)
         alpha = safe_step("keep_main_subject", alpha, lambda a: keep_main_subject(a, rgb, 0.05, log), 0.35, log)
         alpha = clean_hair_wall_pockets(rgb, alpha, log)
         rgb, alpha = defringe_light_bg(rgb, alpha, None, log, union_mask=mask)

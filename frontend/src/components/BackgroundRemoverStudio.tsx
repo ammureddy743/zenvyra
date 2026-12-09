@@ -833,7 +833,13 @@ export function BackgroundRemoverStudio() {
               throw new Error("The finished cutout could not be downloaded. Please retry.");
             }
             const serverWarning = resultResponse.headers.get("X-Quality-Warning");
-            setTierUsed(resultResponse.headers.get("X-Tier-Used"));
+            const usedTier = resultResponse.headers.get("X-Tier-Used");
+            const usedModel = resultResponse.headers.get("X-Model-Used");
+            setTierUsed(
+              usedTier
+                ? `${usedTier}${usedModel ? ` · ${usedModel}` : ""}`
+                : usedModel
+            );
             if (serverWarning) setQualityWarning(serverWarning);
             else if (dimensions && Math.min(dimensions.w, dimensions.h) < 300) {
               setQualityWarning(`Low resolution input (${dimensions.w}×${dimensions.h}px). For sharpest cutouts, use an image at least 600px on its shortest side.`);

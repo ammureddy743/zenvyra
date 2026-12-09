@@ -108,6 +108,24 @@ def analyze(rgb: np.ndarray, mask: np.ndarray) -> dict:
     }
 
 
+def union_near_base_mask(base: np.ndarray, detail: np.ndarray) -> np.ndarray:
+    """Add nearby detail and connected subject parts without distant mask islands."""
+    if base.shape != detail.shape:
+        detail = resize_f32(detail, (base.shape[1], base.shape[0]))
+    # A small absolute floor bridges tiny mask gaps in lower-resolution work
+    # images (for example, white fabric separated from the body by soft alpha).
+    radius = max(8, round(0.01 * min(base.shape)))
+    base_region = base > np.float32(0.3)
+    near_base = ndi.binary_dilation(base_region, iterations=radius)
+    detail_core = detail > np.float32(0.5)
+    labels, count = ndi.label(detail_core)
+    anchored_ids = np.unique(labels[near_base & detail_core]) if count else np.array([], dtype=np.int32)
+    anchored_ids = anchored_ids[anchored_ids > 0]
+    anchored_detail = np.isin(labels, anchored_ids) if anchored_ids.size else np.zeros_like(base_region)
+    support = near_base | anchored_detail
+    return np.where(support, np.maximum(base, detail), base).astype(np.float32)
+
+
 # ----------------------------------------------------------------------------- matting
 def _uncertain_boxes(band: np.ndarray, merge_gap: int = 64, max_boxes: int = 12) -> list[tuple[int, int, int, int]]:
     labels, count = ndi.label(band)

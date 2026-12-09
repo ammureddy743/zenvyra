@@ -167,6 +167,7 @@ async def bg_job_result(
     headers = {
         "X-Timing": result.timing_header,
         "X-Tier-Used": result.tier_used,
+        "X-Model-Used": result.model_used,
         "X-Original-Width": str(result.width),
         "X-Original-Height": str(result.height),
         "X-Processing-Ms": str(result.processing_ms),

@@ -1,14 +1,19 @@
 from __future__ import annotations
 
+import logging
+
 import numpy as np
 from PIL import Image
 
 from .. import models
 from ..common import (analyze, apply_consensus, available_ram_gb, clean_hair_wall_pockets,
                       decontaminate, defringe_light_bg, keep_main_subject,
-                      refine_with_matting, restore_thick_regions, safe_step)
+                      refine_with_matting, restore_thick_regions, safe_step,
+                      union_near_base_mask)
 from .base import Engine, EngineOutput
 from ..runtime import timed
+
+_logger = logging.getLogger("zenvyra.bg.pro")
 
 
 class ProEngine(Engine):
@@ -24,9 +29,11 @@ class ProEngine(Engine):
     def build_union(
         self, img: Image.Image, log: list[str]
     ) -> tuple[np.ndarray, str, np.ndarray, np.ndarray | None]:
+        models.clear_segment_trace()
         a = models.segment(img, self.primary_model, self.max_model_side)
+        actual_primary = models.last_segment_model(self.primary_model)
         models.free()
-        used = self.primary_model
+        used = actual_primary
         union = a
         b_valid: np.ndarray | None = None
         if available_ram_gb() < 1.5:
@@ -36,12 +43,14 @@ class ProEngine(Engine):
             # Always include the person model when resources allow. Face detectors and
             # low-resolution mask agreement can miss hair, profile faces, and fine
             # person details, so they must not decide whether the detail mask runs.
+            models.clear_segment_trace()
             b = models.segment(img, "u2net_human_seg", 768)
+            actual_person = models.last_segment_model("u2net_human_seg")
             models.free()
             area_a, area_b = float((a > 0.5).mean()), float((b > 0.5).mean())
             if area_a > 0 and area_b >= 0.02 and 0.15 * area_a <= area_b <= 3.0 * area_a:
-                union = np.maximum(a, b)
-                used += "+u2net_human_seg"
+                union = union_near_base_mask(a, b)
+                used += f"+{actual_person}"
                 b_valid = b
             else:
                 log.append(f"union: ignored person model (areas A={area_a:.2f} B={area_b:.2f})")
@@ -53,6 +62,8 @@ class ProEngine(Engine):
         log: list[str] = []
         rgb = np.asarray(img.convert("RGB"), dtype=np.float32) / 255.0
         union, used, mask_a, mask_b = timed("union", self.build_union, img, log)
+        log.append(f"model_used: {used}")
+        _logger.info("Background-removal model(s) used: %s", used)
         from ..common import resize_f32
         _, preview_size = (1.0, (min(640, rgb.shape[1]), min(640, rgb.shape[0])))
         stats = analyze(resize_f32(rgb, preview_size), resize_f32(union, preview_size))
@@ -65,7 +76,12 @@ class ProEngine(Engine):
             0.65,
             log,
         )
-        thick_safe = np.where((alpha > 0.35) | ((mask_b if mask_b is not None else union) > 0.5), union, mask_b if mask_b is not None else union)
+        detail_mask = mask_b if mask_b is not None else union
+        thick_safe = np.where(
+            (alpha > 0.35) | (detail_mask > 0.5),
+            union,
+            mask_a,
+        )
         alpha = restore_thick_regions(alpha, thick_safe, log)     # preserve clothing and other solid foreground details
         # Remove detached background regions while retaining details connected
         # to the main subject and a soft guard around its silhouette.
