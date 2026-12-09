@@ -19,7 +19,7 @@ from io import BytesIO
 from typing import Any, Literal
 
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import Image, ImageCms, ImageOps
 
 from . import models
 from .common import (
@@ -72,7 +72,13 @@ _CACHE_LOCK = threading.Lock()
 
 def _cache_key(raw_bytes: bytes, tier: str, hair_detail: int, ram_bucket: int, max_out: int) -> str:
     digest = hashlib.sha256(raw_bytes)
-    digest.update(f"|{tier}|{hair_detail}|ram={ram_bucket}|max={max_out}".encode())
+    diag_flags = (
+        os.getenv("BG_CLEANUP_DIAGNOSTICS", "0"),
+        os.getenv("BG_DIAG_SKIP_DEFRINGE", "0"),
+        os.getenv("BG_DIAG_SKIP_DECONTAMINATE", "0"),
+        os.getenv("BG_DIAG_PATCH_NORM", ""),
+    )
+    digest.update(f"|{tier}|{hair_detail}|ram={ram_bucket}|max={max_out}|diag={diag_flags}".encode())
     return digest.hexdigest()
 
 
@@ -372,8 +378,31 @@ def process_background_removal(
         ecommerce = False
 
     orig_pil = timed("decode", Image.open, BytesIO(raw_bytes))
-    icc_profile = orig_pil.info.get("icc_profile") if (keep_icc and stage_features["keep_icc"]) else None
-    img = timed("decode", lambda: ImageOps.exif_transpose(orig_pil).convert("RGB"))
+    keep_output_icc = keep_icc and stage_features["keep_icc"]
+    srgb_profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB"))
+    srgb_profile_bytes = srgb_profile.tobytes()
+    input_profile_converted = True
+
+    def decode_srgb() -> Image.Image:
+        nonlocal input_profile_converted
+        oriented = ImageOps.exif_transpose(orig_pil)
+        input_icc = orig_pil.info.get("icc_profile")
+        if input_icc:
+            try:
+                source_profile = ImageCms.ImageCmsProfile(BytesIO(input_icc))
+                return ImageCms.profileToProfile(
+                    oriented, source_profile, srgb_profile, outputMode="RGB"
+                )
+            except (ImageCms.PyCMSError, OSError, ValueError):
+                # Some files carry malformed or unsupported profiles; retain the
+                # prior Pillow RGB decode behavior for those files.
+                input_profile_converted = False
+        return oriented.convert("RGB")
+
+    img = timed("decode", decode_srgb)
+    # Once pixels are normalized to sRGB, embed the matching profile rather
+    # than copying a possibly non-sRGB source profile onto transformed pixels.
+    icc_profile = srgb_profile_bytes if keep_output_icc and input_profile_converted else None
     warning = None
     used = tier
     _acquire_worker_lock(lock_timeout)
@@ -457,7 +486,7 @@ def process_background_removal(
                     out_rgb_work, refined_work, analyze(out_rgb_work, first_mask), retry_log,
                     union_mask=first_mask, passes=2,
                 )
-                retry_rgb = decontaminate(retry_rgb, retry_alpha)
+                retry_rgb = decontaminate(retry_rgb, retry_alpha, log=retry_log)
                 retry_score = score_result(retry_rgb, retry_alpha, first_mask, analyze(retry_rgb, first_mask))
                 if _score_rank(retry_score) >= _score_rank(score):
                     out.rgb = retry_rgb

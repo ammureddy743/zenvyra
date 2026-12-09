@@ -15,6 +15,7 @@ if BACKEND_DIR not in sys.path:
 
 from bg_engines import ENGINES, models
 from bg_engines.common import (
+    _log_cleanup_delta,
     clean_hair_wall_pockets,
     decontaminate,
     defringe_light_bg,
@@ -25,6 +26,45 @@ from bg_engines.common import (
 )
 
 GOLDEN_SAREE_HAIR = Path(__file__).resolve().parents[2] / "golden" / "saree_hair.jpg"
+
+
+def test_cleanup_diagnostic_reports_rgb_and_alpha_counts_by_band(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BG_CLEANUP_DIAGNOSTICS", "1")
+    monkeypatch.setenv("BG_DIAG_PATCH_NORM", "0,0,1,1")
+    alpha = np.array([[0.2, 0.5, 0.95], [0.1, 0.8, 0.91]], dtype=np.float32)
+    alpha_after = alpha.copy()
+    alpha_after[0, 0] -= 0.1
+    alpha_after[0, 1] -= 0.1
+    alpha_after[1, 2] -= 0.1
+    rgb = np.zeros((*alpha.shape, 3), dtype=np.float32)
+    rgb_after = rgb.copy()
+    rgb_after[0, 0, 0] = 4.0 / 255.0
+    rgb_after[0, 2, 2] = 5.0 / 255.0
+    rgb_after[1, 1, 0] = 4.0 / 255.0
+
+    log: list[str] = []
+    _log_cleanup_delta("synthetic", rgb, alpha, rgb_after, alpha_after, log)
+
+    assert log[0] == (
+        "cleanup_diag:synthetic alpha<0.3:rgb_gt3=1,alpha_lowered=1 "
+        "alpha0.3-0.9:rgb_gt3=1,alpha_lowered=1 "
+        "alpha>0.9:rgb_gt3=1,alpha_lowered=1"
+    )
+    assert "solid_patch_rgb_mean_before=[0.0, 0.0, 0.0] after=[0.0, 0.0, 2.5]" in log[1]
+
+
+def test_cleanup_skip_flags_only_apply_in_diagnostic_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    rgb, alpha, _, _ = _make_disc_with_halo((0.10, 0.10, 0.12), (0.90, 0.90, 0.90))
+    monkeypatch.delenv("BG_CLEANUP_DIAGNOSTICS", raising=False)
+    monkeypatch.delenv("BG_DIAG_SKIP_DECONTAMINATE", raising=False)
+    baseline = decontaminate(rgb, alpha)
+    monkeypatch.setenv("BG_DIAG_SKIP_DECONTAMINATE", "1")
+    normal = decontaminate(rgb, alpha)
+    assert np.array_equal(normal, baseline)
+
+    monkeypatch.setenv("BG_CLEANUP_DIAGNOSTICS", "1")
+    skipped = decontaminate(rgb, alpha)
+    assert np.array_equal(skipped, rgb)
 
 
 def _make_disc_with_halo(

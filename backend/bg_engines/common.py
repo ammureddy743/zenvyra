@@ -346,14 +346,73 @@ def _nearest_region_rgb(rgb: np.ndarray, region: np.ndarray) -> tuple[np.ndarray
 
 
 # ----------------------------------------------------------------------------- colour cleanup
+def _cleanup_diagnostic_enabled() -> bool:
+    return os.getenv("BG_CLEANUP_DIAGNOSTICS") == "1"
+
+
+def _log_cleanup_delta(
+    name: str,
+    rgb_before: np.ndarray,
+    alpha_before: np.ndarray,
+    rgb_after: np.ndarray,
+    alpha_after: np.ndarray,
+    log: list[str] | None,
+) -> None:
+    if not _cleanup_diagnostic_enabled() or log is None:
+        return
+    changed = np.max(np.abs(rgb_after - rgb_before), axis=-1) > np.float32(3.0 / 255.0)
+    lowered = alpha_after < alpha_before - np.float32(1e-6)
+    bands = (
+        ("alpha<0.3", alpha_before < np.float32(0.3)),
+        ("alpha0.3-0.9", (alpha_before >= np.float32(0.3)) & (alpha_before <= np.float32(0.9))),
+        ("alpha>0.9", alpha_before > np.float32(0.9)),
+    )
+    counts = " ".join(
+        f"{label}:rgb_gt3={int((changed & mask).sum())},alpha_lowered={int((lowered & mask).sum())}"
+        for label, mask in bands
+    )
+    log.append(f"cleanup_diag:{name} {counts}")
+    patch_raw = os.getenv("BG_DIAG_PATCH_NORM")
+    if patch_raw:
+        try:
+            x, y, width, height = (float(value) for value in patch_raw.split(","))
+            h, w = alpha_before.shape
+            x0, y0 = max(0, int(round(x * w))), max(0, int(round(y * h)))
+            x1 = min(w, int(round((x + width) * w)))
+            y1 = min(h, int(round((y + height) * h)))
+            patch_alpha = alpha_before[y0:y1, x0:x1]
+            solid = patch_alpha > np.float32(0.9)
+            before_patch = rgb_before[y0:y1, x0:x1][solid]
+            after_patch = rgb_after[y0:y1, x0:x1][solid]
+            if before_patch.size:
+                before_mean = np.mean(before_patch, axis=0) * 255.0
+                after_mean = np.mean(after_patch, axis=0) * 255.0
+                log.append(
+                    f"cleanup_diag:{name} solid_patch_rgb_mean_before="
+                    f"{np.round(before_mean, 2).tolist()} after={np.round(after_mean, 2).tolist()}"
+                )
+            else:
+                log.append(f"cleanup_diag:{name} solid_patch_rgb_mean=unavailable(no alpha>0.9 pixels)")
+        except (ValueError, TypeError):
+            log.append("cleanup_diag:invalid BG_DIAG_PATCH_NORM; expected normalized x,y,width,height")
+
+
 @timed_stage("decontaminate")
-def decontaminate(rgb: np.ndarray, alpha: np.ndarray, strength: float = 0.6) -> np.ndarray:
+def decontaminate(
+    rgb: np.ndarray, alpha: np.ndarray, strength: float = 0.6, log: list[str] | None = None
+) -> np.ndarray:
     """Estimate uncontaminated foreground colour for every soft edge pixel."""
     rgb_f = np.asarray(rgb, dtype=np.float32)
     a = np.asarray(alpha, dtype=np.float32)
+    if _cleanup_diagnostic_enabled() and os.getenv("BG_DIAG_SKIP_DECONTAMINATE") == "1":
+        if log is not None:
+            log.append("cleanup_diag:decontaminate skipped")
+        _log_cleanup_delta("decontaminate", rgb_f, a, rgb_f, a, log)
+        return rgb_f
     bg_raw = a < np.float32(0.02)
     core = ndi.binary_erosion(a >= np.float32(0.97), iterations=3)
     if not bg_raw.any() or not core.any():
+        _log_cleanup_delta("decontaminate", rgb_f, a, rgb_f, a, log)
         return rgb_f
     bg_rgb, _ = _eroded_bg_map(rgb_f, bg_raw)
     core_idx = cast(np.ndarray, ndi.distance_transform_edt(~core, return_distances=False, return_indices=True))
@@ -386,7 +445,9 @@ def decontaminate(rgb: np.ndarray, alpha: np.ndarray, strength: float = 0.6) -> 
     strong_fix = wall_like | ((closer_to_bg | bright_spill) & (a < np.float32(0.65)))
     w = np.where(strong_fix, np.maximum(w_base, np.float32(0.95)), w_base).astype(np.float32)
     corrected = (np.float32(1.0) - w[..., None]) * fg + w[..., None] * nearest
-    return np.where(soft[..., None], corrected, rgb_f).astype(np.float32)
+    out = np.where(soft[..., None], corrected, rgb_f).astype(np.float32)
+    _log_cleanup_delta("decontaminate", rgb_f, a, out, a, log)
+    return out
 
 
 def _save_defringe_debug(
@@ -447,6 +508,13 @@ def defringe_light_bg(
     started = time.perf_counter()
     rgb_f = np.asarray(rgb, dtype=np.float32)
     alpha_f = np.asarray(alpha, dtype=np.float32)
+    if _cleanup_diagnostic_enabled() and os.getenv("BG_DIAG_SKIP_DEFRINGE") == "1":
+        msg = "cleanup_diag:defringe skipped"
+        print(msg)
+        if log is not None:
+            log.append(msg)
+        _log_cleanup_delta("defringe", rgb_f, alpha_f, rgb_f, alpha_f, log)
+        return rgb_f, alpha_f
     h_full, w_full = alpha_f.shape
 
     # 1. Work on <= 1600 long side copy, then upsample multiplier smoothly if larger
@@ -473,6 +541,7 @@ def defringe_light_bg(
         print(msg)
         if log is not None:
             log.append(msg)
+        _log_cleanup_delta("defringe", rgb_f, alpha_f, rgb_f, alpha_f, log)
         return rgb_f, alpha_f
 
     # 3. B: local background colour (eroded away from hair/edge shadows, fallback to border)
@@ -545,6 +614,7 @@ def defringe_light_bg(
         print(msg)
         if log is not None:
             log.append(msg)
+        _log_cleanup_delta("defringe", rgb_f, alpha_f, rgb_f, alpha_f, log)
         return rgb_f, alpha_f
 
     def _run_pass(cur_alpha: np.ndarray, cur_rgb: np.ndarray, elig_mask: np.ndarray, offset: float) -> tuple[np.ndarray, np.ndarray]:
@@ -625,7 +695,9 @@ def defringe_light_bg(
         dbg_dir = _save_defringe_debug(rgb_w, alpha_w, alpha_w_out, rgb_w_out, soft, eligible, B, F)
         if log is not None:
             log.append(f"debug_dir: {dbg_dir}")
-    return cand_full_rgb, checked_alpha.astype(np.float32)
+    result_alpha = checked_alpha.astype(np.float32)
+    _log_cleanup_delta("defringe", rgb_f, alpha_f, cand_full_rgb, result_alpha, log)
+    return cand_full_rgb, result_alpha
 
 
 def _detect_hair_zones(rgb_w: np.ndarray, subj: np.ndarray) -> tuple[np.ndarray, np.ndarray]:

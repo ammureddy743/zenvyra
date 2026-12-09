@@ -39,5 +39,5 @@ class QuickEngine(Engine):
         # Preserve every model-detected detail in the fast path; connected
         # component pruning can mistake small accessories or hair for specks.
         alpha = mask
-        rgb = decontaminate(rgb, alpha)
+        rgb = decontaminate(rgb, alpha, log=log)
         return EngineOutput(rgb, alpha, model_name, log)

@@ -57,5 +57,5 @@ class PortraitEngine(Engine):
         alpha = clean_hair_wall_pockets(rgb, alpha, log)
         rgb, alpha = defringe_light_bg(rgb, alpha, stats, log, union_mask=mask)   # skips itself when not needed
         alpha = np.where(alpha < np.float32(0.02), np.float32(0.0), alpha).astype(np.float32)
-        rgb = decontaminate(rgb, alpha)
+        rgb = decontaminate(rgb, alpha, log=log)
         return EngineOutput(rgb, alpha, used, log)
