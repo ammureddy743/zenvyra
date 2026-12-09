@@ -4,7 +4,7 @@ import numpy as np
 from PIL import Image
 
 from .. import models
-from ..common import (available_ram_gb, clean_hair_wall_pockets, decontaminate,
+from ..common import (clean_hair_wall_pockets, decontaminate,
                       defringe_light_bg, keep_main_subject, refine_with_matting, safe_step)
 from .base import Engine, EngineOutput
 
@@ -21,16 +21,10 @@ class BalancedEngine(Engine):
         rgb = np.asarray(img.convert("RGB"), dtype=np.float32) / 255.0
         mask = models.segment(img, "isnet-general-use", 1024)
         used = "isnet-general-use"
-        if available_ram_gb() >= 1.5:
-            try:
-                person_mask = models.segment(img, "u2net_human_seg", 640)
-                if float((person_mask > 0.5).mean()) >= 0.02:
-                    mask = np.maximum(mask, person_mask)
-                    used += "+u2net_human_seg"
-                else:
-                    log.append("balanced: ignored empty person mask")
-            except Exception as exc:
-                log.append(f"balanced: person mask unavailable ({exc!r})")
+        # Keep Standard on the general segmentation mask. Unioning a separate
+        # person mask is recall-biased: it can reintroduce nearby background
+        # (chairs, scenery, and floor) around otherwise clean subject edges.
+        # Portrait/Studio remain available when human-specific detail matters.
         models.free()
         alpha = refine_with_matting(rgb, mask, work_side=512, tier=self.tier, log=log)
         alpha = safe_step("keep_main_subject", alpha, lambda a: keep_main_subject(a, rgb, 0.05, log), 0.35, log)
