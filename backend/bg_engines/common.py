@@ -156,7 +156,7 @@ def _matting_budget(tier: str) -> float:
             return max(0.0, float(raw))
         except ValueError:
             pass
-    return {"balanced": 3.0, "portrait": 3.5, "pro": 5.0, "ultra": 8.0}.get(tier, 3.5)
+    return {"balanced": 3.0, "portrait": 5.0, "pro": 7.0, "ultra": 10.0}.get(tier, 3.5)
 
 
 @timed_stage("matting")
@@ -171,7 +171,9 @@ def refine_with_matting(
     """Refine only disconnected uncertain edge crops, preserving the model mask elsewhere."""
     started = clock()
     h, w = mask.shape
-    max_cap = 800 if tier == "ultra" else 448
+    # Preserve enough source detail for fine hair and fur at the higher stages.
+    # Trimap matting is crop-based and remains bounded by the per-tier time budget.
+    max_cap = {"ultra": 960, "pro": 640, "portrait": 640}.get(tier, 448)
     side_cap = min(max_cap, max(64, work_side))
     uncertain = (mask > 0.08) & (mask < 0.85)
     band = ndi.binary_dilation(uncertain, iterations=2)
@@ -1288,6 +1290,15 @@ def finalize_edges(alpha: np.ndarray, feather: float, smooth: float, shift_edge:
     if feather > 0:
         out = ndi.gaussian_filter(out, min(float(feather), 20.0) * 0.5)
     return np.clip(out, 0, 1).astype(np.float32)
+
+
+def antialias_alpha_edges(alpha: np.ndarray) -> np.ndarray:
+    """Lightly soften only the semi-transparent boundary of a full-res mask."""
+    edge_band = (alpha > np.float32(0.02)) & (alpha < np.float32(0.98))
+    if not edge_band.any():
+        return alpha
+    softened = ndi.gaussian_filter(alpha, sigma=0.45)
+    return np.where(edge_band, softened, alpha).astype(np.float32)
 
 
 def _guided_filter_gray(guide: np.ndarray, src: np.ndarray, radius: int, eps: float) -> np.ndarray:

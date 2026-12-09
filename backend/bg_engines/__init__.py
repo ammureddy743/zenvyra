@@ -24,6 +24,7 @@ from PIL import Image, ImageOps
 from . import models
 from .common import (
     analyze,
+    antialias_alpha_edges,
     decontaminate,
     defringe_light_bg,
     available_ram_gb,
@@ -513,6 +514,8 @@ def process_background_removal(
             eps=5e-5,
             strip_rows=STRIP_ROWS,
         )
+        # Reduce sub-pixel stair steps while preserving the solid subject and background.
+        alpha_refined = antialias_alpha_edges(alpha_refined)
         alpha = finalize_edges(alpha_refined, feather, smooth, shift_edge)
         clean_rgb = out.rgb
 

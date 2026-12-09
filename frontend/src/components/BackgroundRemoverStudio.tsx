@@ -790,7 +790,9 @@ export function BackgroundRemoverStudio() {
           }
 
           if (statusResponse.status === 404) {
-            throw new Error("This cutout job expired on the server. Click Remove Background to run it again.");
+            throw new Error(
+              "The Studio job is no longer available on the AI server. The server may have restarted or the backend may be running more than one instance. Your previous cutout is still shown; click Remove Background to retry. Keep the backend at one instance while jobs are stored in memory."
+            );
           }
           if (!statusResponse.ok) {
             throw new Error("Could not read background-removal progress. Please retry.");
