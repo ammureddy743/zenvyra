@@ -613,6 +613,23 @@ def test_remove_foreign_fringe_any_hue_blob(blob_rgb: tuple[float, float, float]
     assert float(cleaned[120, 110]) > 0.98
 
 
+def test_person_mask_union_keeps_small_anchored_detail_but_limits_large_extension() -> None:
+    from bg_engines.common import union_near_base_mask
+
+    h = w = 240
+    yy, xx = np.mgrid[:h, :w]
+    base_region = (xx - 120) ** 2 + (yy - 120) ** 2 <= 24 ** 2
+    hat = ((xx - 120) ** 2 / 15 ** 2 + (yy - 78) ** 2 / 10 ** 2) <= 1.0
+    large_extension = (xx >= 140) & (xx <= 174) & (yy >= 103) & (yy <= 137)
+
+    base = base_region.astype(np.float32)
+    detail = (base_region | hat | large_extension).astype(np.float32)
+    combined = union_near_base_mask(base, detail)
+
+    assert float(combined[hat].mean()) > 0.95
+    assert float(combined[large_extension & (xx > 152)].mean()) < 0.05
+
+
 def test_cleanup_preserves_red_bangles_gold_ring_and_white_hat() -> None:
     from bg_engines.common import (
         apply_consensus,

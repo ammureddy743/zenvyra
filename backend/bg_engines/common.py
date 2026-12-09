@@ -109,7 +109,7 @@ def analyze(rgb: np.ndarray, mask: np.ndarray) -> dict:
 
 
 def union_near_base_mask(base: np.ndarray, detail: np.ndarray) -> np.ndarray:
-    """Add nearby detail and connected subject parts without distant mask islands."""
+    """Add local detail and small anchored components without broad scene regions."""
     if base.shape != detail.shape:
         detail = resize_f32(detail, (base.shape[1], base.shape[0]))
     # A small absolute floor bridges tiny mask gaps in lower-resolution work
@@ -121,7 +121,13 @@ def union_near_base_mask(base: np.ndarray, detail: np.ndarray) -> np.ndarray:
     labels, count = ndi.label(detail_core)
     anchored_ids = np.unique(labels[near_base & detail_core]) if count else np.array([], dtype=np.int32)
     anchored_ids = anchored_ids[anchored_ids > 0]
-    anchored_detail = np.isin(labels, anchored_ids) if anchored_ids.size else np.zeros_like(base_region)
+    # Preserve a small model-only component (such as a white hat) when it is
+    # anchored near the general mask. Large connected additions can contain
+    # scene props/background, so those are limited to the local support band.
+    base_area = max(int((base > np.float32(0.5)).sum()), 1)
+    counts = np.bincount(labels.ravel()) if count else np.zeros(1, dtype=np.int64)
+    small_anchored = anchored_ids[counts[anchored_ids] <= 0.35 * base_area]
+    anchored_detail = np.isin(labels, small_anchored) if small_anchored.size else np.zeros_like(base_region)
     support = near_base | anchored_detail
     return np.where(support, np.maximum(base, detail), base).astype(np.float32)
 
