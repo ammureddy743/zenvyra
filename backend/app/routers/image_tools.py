@@ -22,6 +22,7 @@ from app.routers.deps import (
 )
 from app.services.memory_guard import (
     is_low_ram_container,
+    user_facing_engine_error,
     log_heavy_end,
     log_heavy_start,
     low_ram_503_response,
@@ -223,10 +224,7 @@ async def remove_background(
         if credit_user_id:
             await run_in_threadpool(refund_credit, credit_user_id)
         logger.exception("Background removal failed: %s", exc)
-        raise HTTPException(
-            status_code=500,
-            detail="AI processing failed. Please try again or switch models.",
-        )
+        raise HTTPException(status_code=500, detail=user_facing_engine_error(exc))
 
     extra = {
         "X-Model-Used": result.model_used,

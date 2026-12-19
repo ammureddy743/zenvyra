@@ -58,6 +58,23 @@ def low_ram_503_response() -> JSONResponse:
     )
 
 
+def user_facing_engine_error(exc: Exception, tool: str = "Background removal") -> str:
+    """Translate an engine exception into something a user can act on.
+
+    Raw ONNX Runtime text leaks internal build paths and graph node names and
+    tells the user nothing, so it is logged rather than displayed.
+    """
+    from bg_engines.models import is_allocation_failure
+
+    if is_allocation_failure(exc):
+        return (
+            "This photo needed more memory than the server has free. "
+            "Close other heavy apps and retry, pick a lighter stage "
+            "(Proof or Standard), or upload a smaller version of the photo."
+        )
+    return f"{tool} failed. Please retry, or try a lighter stage."
+
+
 def log_heavy_start(tool: str, size: str, stage: str) -> None:
     logger.info(
         "HEAVY_START tool=%s size=%s stage=%s free_ram_gb=%.2f",

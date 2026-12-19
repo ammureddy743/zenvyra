@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import gc
 import os
+import sys
 from pathlib import Path
 import time
 from typing import Any, Callable, cast
@@ -40,15 +41,81 @@ def small_side(shape: tuple[int, int], target: int = 800) -> tuple[float, tuple[
     return s, (max(1, round(shape[1] * s)), max(1, round(shape[0] * s)))
 
 
+_RAM_FALLBACK_GB = 2.0
+
+
+def _windows_available_gb() -> float | None:
+    """Available memory on Windows via GlobalMemoryStatusEx (no extra dependency).
+
+    Reports the smaller of free physical memory and remaining commit charge.
+    Commit charge alone is not enough: Windows will happily back a 900 MB model
+    load with the page file and then thrash for minutes. Staying inside
+    physical RAM keeps the chosen stage fast as well as loadable.
+    """
+    try:
+        import ctypes
+
+        class _MemoryStatusEx(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong),
+                ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+
+        status = _MemoryStatusEx()
+        status.dwLength = ctypes.sizeof(_MemoryStatusEx)
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            return None
+        return min(status.ullAvailPhys, status.ullAvailPageFile) / float(1024 ** 3)
+    except Exception:
+        return None
+
+
 def available_ram_gb() -> float:
-    """Best-effort available RAM, respecting container (cgroup) limits."""
-    avail = 8.0
+    """Best-effort available RAM, respecting container (cgroup) limits.
+
+    Linux/cgroup is the production path. Windows and macOS have no /proc, so
+    without the branches below this returned an optimistic constant and every
+    RAM guard built on it silently became a no-op on a developer machine.
+
+    Set ZENVYRA_AVAILABLE_RAM_GB to pin the value - used by the tests so engine
+    selection is deterministic, and useful on a host where detection is wrong.
+    """
+    override = os.getenv("ZENVYRA_AVAILABLE_RAM_GB")
+    if override is not None:
+        try:
+            return max(0.0, float(override.strip()))
+        except ValueError:
+            pass
+
+    avail: float | None = None
     try:
         if os.path.exists("/proc/meminfo"):
             with open("/proc/meminfo") as f:
                 for line in f:
                     if line.startswith("MemAvailable:"):
                         avail = float(line.split()[1]) / 1024 ** 2
+                        break
+        if avail is None and sys.platform == "win32":
+            avail = _windows_available_gb()
+        if avail is None:
+            try:
+                import psutil  # optional; absent in the production image
+
+                avail = float(psutil.virtual_memory().available) / 1024 ** 3
+            except Exception:
+                avail = None
+        if avail is None:
+            # Unknown platform: assume a modest machine rather than a large one,
+            # so guards degrade quality instead of attempting an OOM load.
+            avail = _RAM_FALLBACK_GB
+
         for lim, use in (
             ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current"),
             ("/sys/fs/cgroup/memory/memory.limit_in_bytes", "/sys/fs/cgroup/memory/memory.usage_in_bytes"),
@@ -61,8 +128,81 @@ def available_ram_gb() -> float:
                     avail = min(avail, (int(raw) - int(used_raw)) / 1024 ** 3)
                     break
     except Exception:
+        if avail is None:
+            avail = _RAM_FALLBACK_GB
+    return max(0.0, avail)
+
+
+_CGROUP_LIMIT_FILES = (
+    "/sys/fs/cgroup/memory.max",
+    "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+)
+
+
+def memory_is_hard_limited() -> bool:
+    """True when exceeding available memory kills the process instead of paging.
+
+    The distinction decides how much a model may overshoot free RAM:
+
+    * Under a cgroup limit (Render, Fly, any container) the limit is hard.
+      There is no swap to fall back on, so a model whose working set exceeds
+      what is left gets the process OOM-killed mid-request.
+    * On a developer machine with a pagefile or swap, the same overshoot only
+      pages. Measured: isnet-general-use has an 830 MB peak working set and
+      still completed in 7.81 s with 610 MB nominally free.
+
+    Treating both the same is what forced a 5.8 GB laptop down to the 4.4 MB
+    u2netp model, so callers may grant headroom only when this is False.
+    """
+    if os.getenv("ZENVYRA_HARD_MEMORY_LIMIT") is not None:
+        return os.environ["ZENVYRA_HARD_MEMORY_LIMIT"].strip().lower() not in {
+            "0", "false", "no", ""
+        }
+    try:
+        for lim in _CGROUP_LIMIT_FILES:
+            if os.path.exists(lim):
+                with open(lim) as f:
+                    raw = f.read().strip()
+                # "max" or a sentinel near 2^63 means "no limit set".
+                if raw.isdigit() and int(raw) < (1 << 50):
+                    return True
+    except Exception:
         pass
-    return avail
+    return False
+
+
+# How far a pipeline or model may exceed free RAM where overshoot merely pages
+# (a laptop with a pagefile) rather than being OOM-killed (a cgroup limit).
+#
+# An absolute allowance, not a multiplier: the cost of overshooting is the
+# number of bytes paged, which has nothing to do with how much RAM is free. A
+# multiplier would grant the most slack to the machine where overshoot is
+# costliest, and almost none to the small machine that needs the help.
+#
+# 0.35 GB is inside measured-safe territory. On a 5.8 GB laptop with 0.53 GB
+# free, measured on golden/saree_hair.jpg (1065x1600):
+#
+#     quick     1272 MB peak working set   16.5 s
+#     portrait  1123 MB                    21.2 s
+#     balanced  1397 MB                    24.0 s
+#     pro        871 MB                    25.5 s
+#
+# Every tier completed. The same Pro run took 112 s and 1814 MB only when it
+# was allowed to attempt birefnet-general, which cannot load here at all - that
+# is a model-gate problem, not a pipeline one.
+_SOFT_LIMIT_PAGING_GB = 0.35
+
+
+def effective_ram_gb(ram_gb: float | None = None) -> float:
+    """Free RAM a guard should compare against, including any paging allowance.
+
+    Separate from available_ram_gb() on purpose: this is the number to GATE on,
+    while available_ram_gb() stays the number to REPORT. Telling a user they had
+    0.88 GB free when the machine said 0.53 GB would be a lie in service of a
+    threshold.
+    """
+    ram = available_ram_gb() if ram_gb is None else ram_gb
+    return ram if memory_is_hard_limited() else ram + _SOFT_LIMIT_PAGING_GB
 
 
 def free_memory() -> None:
@@ -230,6 +370,23 @@ def refine_with_matting(
         m = resize_f32(crop_mask, (mw, mh))
         image = resize_f32(crop_rgb, (mw, mh)).astype(np.float64)
         fg = ndi.binary_erosion(m >= 0.88, iterations=max(1, round(2 * scale)))
+        # A SOLID region the model is only moderately confident about - a white
+        # hat or white dress against a bright wall - must not be re-decided by
+        # colour matting, which would read it as background. Seed its interior
+        # as known foreground so matting refines only the boundary. Thin strands
+        # (hair, fur) vanish under this erosion, so edge matting is unaffected.
+        # 0.45, not 0.5: the crop is resampled before matting, which softens a
+        # region sitting exactly on 0.5 to just under it.
+        #
+        # The erosion depth separates the two cases. A solid object (hat, dress)
+        # keeps a core at any depth; broad but soft fabric - saree, loose hair -
+        # does not survive 12 steps, so it stays with matting where it belongs.
+        # Measured on golden/saree_hair.jpg: 6x -> 1.77% area swing (over the
+        # 1.5% budget), 10x -> 1.42%, 12x -> 1.25%, with hat retention 0.992
+        # unchanged throughout.
+        fg_core = ndi.binary_erosion(m >= 0.45, iterations=max(2, round(12 * scale)))
+        if fg_core.any():
+            fg = fg | fg_core
         bg = ~ndi.binary_dilation(m > 0.06, iterations=max(1, round(3 * scale)))
         tri = np.full(m.shape, 0.5, dtype=np.float64)
         tri[bg] = 0.0
@@ -266,6 +423,17 @@ def refine_with_matting(
             continue
         alpha = np.clip(np.asarray(alpha, dtype=np.float32), 0.0, 1.0)
         alpha_crop = resize_f32(alpha, (cw, ch)) if alpha.shape != (ch, cw) else alpha
+        # Matting REFINES the model's mask; it must not overrule it. Colour
+        # matting reads a thin but opaque part sitting against a similar
+        # coloured background - a finger on a bright wall, a glasses arm, a
+        # chain - as background and deletes it outright. Hold a floor
+        # proportional to the model's own confidence, fading to nothing by
+        # 0.55 so genuinely uncertain regions (soft saree fabric, loose hair)
+        # remain matting's decision and keep their soft edge.
+        confident = np.clip(
+            (crop_mask - np.float32(0.55)) / np.float32(0.35), 0.0, 1.0
+        ).astype(np.float32)
+        alpha_crop = np.maximum(alpha_crop, confident * crop_mask)
         view = refined[y0:y1, x0:x1]
         view[crop_band] = alpha_crop[crop_band]
         del image, m, alpha_crop, alpha
@@ -1017,7 +1185,10 @@ def restore_thick_regions(alpha: np.ndarray, union_mask: np.ndarray, log: list[s
     a = resize_f32(alpha, size)
     m = resize_f32(union_mask, size)
     r = max(3, round(0.015 * min(m.shape)))
-    thick = ndi.binary_opening(m > 0.8, structure=np.ones((2 * r + 1, 2 * r + 1)))
+    # >= 0.7, not > 0.8: a model is often only ~0.75 sure about a white hat on a
+    # white wall, which is precisely the case this guard exists for. The
+    # component still has to be >=1% of the subject and touch a confident part.
+    thick = ndi.binary_opening(m >= 0.7, structure=np.ones((2 * r + 1, 2 * r + 1)))
     removed = thick & (a < 0.3)
     lab, n = ndi.label(removed)
     if n == 0:
@@ -1037,6 +1208,36 @@ def restore_thick_regions(alpha: np.ndarray, union_mask: np.ndarray, log: list[s
     soft = resize_f32(soft, (alpha.shape[1], alpha.shape[0]))
     log.append(f"restore_thick_regions: restored {count} region(s)")
     return np.maximum(alpha, soft * union_mask)
+
+
+def consensus_safe_mask(
+    alpha_pre: np.ndarray,
+    alpha_post: np.ndarray,
+    union_mask: np.ndarray,
+    mask_a: np.ndarray,
+    mask_b: np.ndarray | None,
+) -> np.ndarray:
+    """Build the mask restore_thick_regions may restore from.
+
+    restore_thick_regions exists to undo CLEANUP damage - matting, defringing
+    or speck removal eating a white hat or a white dress. apply_consensus is
+    not cleanup: it is a two-model verdict that a region is background, which
+    is how an attached shelf, a wall sign or a studio prop that only the
+    general model claimed gets dropped.
+
+    The two must not fight. Where the current alpha is empty and the person
+    model never saw the region, mask A is the only remaining evidence that a
+    thick object is there, so it is the right fallback for a hat that matting
+    ate. But mask A is also exactly where a hallucinated prop lives, so any
+    pixel consensus deliberately emptied is excluded - otherwise a solid
+    shelf at 0.96 in mask A is handed straight back the moment consensus
+    removes it.
+    """
+    detail_mask = mask_b if mask_b is not None else union_mask
+    safe = np.where((alpha_post > 0.35) | (detail_mask > 0.5), union_mask, mask_a)
+    # Solid before consensus, empty after: a verdict, not cleanup damage.
+    rejected = (alpha_pre > 0.5) & (alpha_post < 0.2)
+    return np.where(rejected, np.float32(0.0), safe).astype(np.float32)
 
 
 def _detect_face_ellipse(rgb_s: np.ndarray, alpha_s: np.ndarray) -> np.ndarray:
@@ -1180,7 +1381,19 @@ def apply_consensus(
     # Protect thick person regions confirmed by B, plus thick clothing (white dress/skirt)
     # caught by A inside the portrait envelope (below a torso core or between people).
     thick_person = ndi.binary_opening(b_m > 0.75, structure=np.ones((2 * r_thick + 1, 2 * r_thick + 1)))
-    thick_a = ndi.binary_opening(a_m > 0.70, structure=np.ones((2 * r_thick + 1, 2 * r_thick + 1)))
+    # > 0.65, not > 0.70: this only decides which regions are CONSIDERED as
+    # clothing; the portrait_envelope test below is the actual discriminator.
+    # The margin matters because the general model is not confident about
+    # fabric - on the sample photo it reads the baby's tulle dress at 0.794 and
+    # a white fleece hat at 0.317, where the person model reads them 0.996 and
+    # 0.709.
+    #
+    # Not lower: a retail shelf in the same photo reads 0.602, and dropping to
+    # 0.50 admitted it as a clothing candidate, where it passed the envelope
+    # test and became unremovable (shelf alpha 0.567 instead of 0.069). Garments
+    # the person model does see are already protected by thick_person, so this
+    # threshold does not need to reach down to them.
+    thick_a = ndi.binary_opening(a_m > 0.65, structure=np.ones((2 * r_thick + 1, 2 * r_thick + 1)))
     b_solid_eroded = ndi.binary_erosion(b_m > 0.75, iterations=max(2, round(0.015 * min(h, w))))
     above_b = np.maximum.accumulate(b_solid_eroded, axis=0) if b_solid_eroded.any() else np.zeros((h, w), dtype=bool)
     has_left = np.maximum.accumulate(b_solid, axis=1)

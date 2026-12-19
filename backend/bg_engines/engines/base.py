@@ -28,7 +28,9 @@ class Engine:
 
     def check_resources(self, ram_gb: float) -> None:
         if ram_gb < self.min_ram_gb:
-            raise EngineUnavailable(f"{self.tier} needs {self.min_ram_gb} GB free RAM, have {ram_gb:.1f}")
+            raise EngineUnavailable(
+                f"{self.tier} needs {self.min_ram_gb:.2f} GB free RAM, have {ram_gb:.2f}"
+            )
 
     def run(self, img: Image.Image) -> EngineOutput:  # pragma: no cover
         raise NotImplementedError

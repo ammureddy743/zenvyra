@@ -38,6 +38,11 @@ def _install_fake_segment(monkeypatch: pytest.MonkeyPatch, subject: np.ndarray) 
             "birefnet-general",
             "u2netp",
         }
+        # Stub the ONNX call, not the model CHOICE: resolve through the real
+        # gates and record the trace exactly as models.segment would, so tests
+        # that assert X-Model-Used are testing the gates rather than a string
+        # the engine happened to pass in.
+        models._SEGMENT_TRACE.model = models.affordable_model(model)
         w, h = img.size
         if (h, w) == subject.shape:
             return soft_mask.copy()
@@ -119,7 +124,11 @@ def test_api_tier_fallback_sets_warning_header(monkeypatch: pytest.MonkeyPatch) 
     )
     assert resp.status_code == 200
     assert resp.headers["X-Tier-Used"] == "pro"
-    assert "ultra" in resp.headers.get("X-Quality-Warning", "").lower()
+    # The machine-readable header keeps tier ids; the human-readable warning
+    # names stages the way the UI labels them, so "ultra" reads as "Max".
+    warning = resp.headers.get("X-Quality-Warning", "")
+    assert "Max" in warning, warning
+    assert "Studio" in warning, warning
 
 
 def test_api_low_ram_512mb_falls_back_cleanly(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -128,6 +137,12 @@ def test_api_low_ram_512mb_falls_back_cleanly(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(bg_engines, "available_ram_gb", lambda: 0.4)
     import bg_engines.engines.quick as quick_mod
     monkeypatch.setattr(quick_mod, "available_ram_gb", lambda: 0.4)
+    # models.affordable_model owns the per-model RAM gates, so the scenario is
+    # only real if it sees the same 0.4 GB (the autouse fixture pins 8.0).
+    # A 512 MB container is HARD limited: overshooting is an OOM kill, not a
+    # page-out, so no paging allowance applies and u2netp is the only safe pick.
+    monkeypatch.setenv("ZENVYRA_AVAILABLE_RAM_GB", "0.4")
+    monkeypatch.setenv("ZENVYRA_HARD_MEMORY_LIMIT", "1")
 
     client = TestClient(app)
     resp = client.post(

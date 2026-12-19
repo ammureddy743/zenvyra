@@ -230,6 +230,19 @@ const FALLBACK_STAGES: ReadonlyArray<BgStage> = [
     },
   },
 ];
+
+// The API reports the stage it actually used as a tier id ("balanced"); the
+// warning banner and the stage picker both speak in display names
+// ("Standard"). Translate at the one point the id enters the UI, so a result
+// line never disagrees with the banner above it. Ids are a fixed enum, so the
+// static table is authoritative and avoids a stale closure over `stages`.
+const STAGE_LABELS: Readonly<Record<string, string>> = Object.fromEntries(
+  FALLBACK_STAGES.map((s) => [s.id, s.name])
+);
+
+function stageLabel(tierId: string): string {
+  return STAGE_LABELS[tierId] ?? tierId;
+}
 type BatchStatus = "queued" | "processing" | "success" | "failed";
 interface BatchItem {
   id: string;
@@ -814,7 +827,7 @@ export function BackgroundRemoverStudio() {
               const previewBlob = await previewResponse.blob();
               previewUrl = URL.createObjectURL(previewBlob);
               setResultUrl(previewUrl);
-              setTierUsed("balanced");
+              setTierUsed(stageLabel("balanced"));
               setQualityWarning(`Showing a Standard preview while ${tier === "pro" ? "Studio" : "Max"} quality is refined.`);
               previewLoaded = true;
             }
@@ -837,7 +850,7 @@ export function BackgroundRemoverStudio() {
             const usedModel = resultResponse.headers.get("X-Model-Used");
             setTierUsed(
               usedTier
-                ? `${usedTier}${usedModel ? ` · ${usedModel}` : ""}`
+                ? `${stageLabel(usedTier)}${usedModel ? ` · ${usedModel}` : ""}`
                 : usedModel
             );
             if (serverWarning) setQualityWarning(serverWarning);
@@ -1126,7 +1139,7 @@ export function BackgroundRemoverStudio() {
           if (resolvedTier && resolvedTier !== tier) {
             setQualityWarning(
               serverWarning ||
-                `Requested ${tier} mode was unavailable; used ${resolvedTier} instead.`
+                `${stageLabel(tier)} was unavailable for this image; ${stageLabel(resolvedTier)} was used instead.`
             );
           } else if (serverWarning) {
             setQualityWarning(serverWarning);

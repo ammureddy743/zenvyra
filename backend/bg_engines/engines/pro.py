@@ -8,7 +8,7 @@ from PIL import Image
 from .. import models
 from ..common import (analyze, apply_consensus, available_ram_gb, clean_hair_wall_pockets,
                       decontaminate, defringe_light_bg, keep_main_subject,
-                      refine_with_matting, restore_thick_regions, safe_step,
+                      consensus_safe_mask, refine_with_matting, restore_thick_regions, safe_step,
                       union_near_base_mask)
 from .base import Engine, EngineOutput
 from ..runtime import timed
@@ -21,7 +21,10 @@ class ProEngine(Engine):
 
     tier = "pro"
     label = "Pro Quality (Recommended)"
-    min_ram_gb = 1.8
+    # Gate the PIPELINE, not the model: models.affordable_model() now picks a
+    # backbone that fits, so Pro's matting/consensus/defringe chain can still
+    # run on a small machine instead of collapsing to the quick engine.
+    min_ram_gb = 0.8
     primary_model = "birefnet-general"
     max_model_side = 1280
     matting_side = 640
@@ -36,7 +39,10 @@ class ProEngine(Engine):
         used = actual_primary
         union = a
         b_valid: np.ndarray | None = None
-        if available_ram_gb() < 1.5:
+        # Measured need, not a guess: see models.can_run. The comment below has
+        # always said "always include the person model when resources allow";
+        # a 1.5 GB threshold against a 708 MB model meant it rarely did.
+        if not models.can_run("u2net_human_seg"):
             log.append("union: skipped person model (low RAM)")
             return union, used, a, None
         try:
@@ -69,6 +75,7 @@ class ProEngine(Engine):
         stats = analyze(resize_f32(rgb, preview_size), resize_f32(union, preview_size))
         log.append(f"analysis: {stats}")
         alpha = refine_with_matting(rgb, union, work_side=self.matting_side, tier=self.tier, log=log)
+        pre_consensus = alpha
         alpha = safe_step(
             "consensus",
             alpha,
@@ -76,12 +83,7 @@ class ProEngine(Engine):
             0.65,
             log,
         )
-        detail_mask = mask_b if mask_b is not None else union
-        thick_safe = np.where(
-            (alpha > 0.35) | (detail_mask > 0.5),
-            union,
-            mask_a,
-        )
+        thick_safe = consensus_safe_mask(pre_consensus, alpha, union, mask_a, mask_b)
         alpha = restore_thick_regions(alpha, thick_safe, log)     # preserve clothing and other solid foreground details
         # Remove detached background regions while retaining details connected
         # to the main subject and a soft guard around its silhouette.

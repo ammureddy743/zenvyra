@@ -34,7 +34,7 @@ STAGES: list[dict[str, Any]] = [
         "use_for": "Products, pets, everyday photos",
         "speed": "fast",
         "best_for": ["Products", "Pets", "Everyday photos"],
-        "min_ram_gb": 1.0,
+        "min_ram_gb": 0.6,
         "recommended": False,
         "features": {
             "max_output_px": 3000,
@@ -58,7 +58,7 @@ STAGES: list[dict[str, Any]] = [
         "use_for": "Weddings, studio portraits, hair detail",
         "speed": "medium",
         "best_for": ["Weddings", "Studio portraits", "Hair detail"],
-        "min_ram_gb": 1.2,
+        "min_ram_gb": 0.7,
         "recommended": False,
         "features": {
             "max_output_px": 6000,
@@ -82,7 +82,7 @@ STAGES: list[dict[str, Any]] = [
         "use_for": "Final delivery, jewellery, saree, white dress, tricky edges",
         "speed": "thorough",
         "best_for": ["Final delivery", "Jewellery", "Saree", "White dress", "Tricky edges"],
-        "min_ram_gb": 1.8,
+        "min_ram_gb": 0.8,
         "recommended": True,
         "features": {
             "max_output_px": 6000,

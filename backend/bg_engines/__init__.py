@@ -28,6 +28,7 @@ from .common import (
     decontaminate,
     defringe_light_bg,
     available_ram_gb,
+    effective_ram_gb,
     blend_hair_detail,
     compute_drop_shadow_alpha,
     finalize_edges,
@@ -42,6 +43,7 @@ from .common import (
     upsample_rgb_strip,
 )
 from .engines import ENGINES, Engine, EngineOutput, EngineUnavailable
+from .models import is_allocation_failure
 from .stages import STAGE_BY_ID, STAGES, normalize_format
 from .runtime import check_cancelled, checkpoint, has_cancel_check, timed, timed_request
 
@@ -61,6 +63,14 @@ _NEXT_TIER: dict[str, Tier] = {
     "balanced": "pro",
     "portrait": "pro",
     "pro": "ultra",
+}
+# Downward ladder used when an engine cannot run here. Stepping down one stage
+# keeps far more quality than dropping straight to the lightest model.
+_PREV_TIER: dict[str, Tier] = {
+    "ultra": "pro",
+    "pro": "portrait",
+    "portrait": "balanced",
+    "balanced": "quick",
 }
 _LOCK = threading.Semaphore(1)       # one request at a time on small servers
 _CACHE_TTL_S = 600.0
@@ -385,14 +395,21 @@ def process_background_removal(
 
     def decode_srgb() -> Image.Image:
         nonlocal input_profile_converted
-        oriented = ImageOps.exif_transpose(orig_pil)
+        # exif_transpose and profileToProfile both return None only when asked
+        # to work in place, which we never do. Narrow them anyway so the decode
+        # has a single, total definition of "the oriented sRGB image".
+        transposed = ImageOps.exif_transpose(orig_pil)
+        oriented = orig_pil if transposed is None else transposed
         input_icc = orig_pil.info.get("icc_profile")
         if input_icc:
             try:
                 source_profile = ImageCms.ImageCmsProfile(BytesIO(input_icc))
-                return ImageCms.profileToProfile(
+                converted = ImageCms.profileToProfile(
                     oriented, source_profile, srgb_profile, outputMode="RGB"
                 )
+                if converted is not None:
+                    return converted
+                input_profile_converted = False
             except (ImageCms.PyCMSError, OSError, ValueError):
                 # Some files carry malformed or unsupported profiles; retain the
                 # prior Pillow RGB decode behavior for those files.
@@ -408,6 +425,12 @@ def process_background_removal(
     _acquire_worker_lock(lock_timeout)
     try:
         ram = available_ram_gb()
+        # Gate on effective RAM, report the real figure. On a host with a
+        # pagefile a pipeline may exceed free RAM and merely page: every tier
+        # completed in 16-26 s on a laptop with 0.53 GB free, so refusing Pro
+        # there and dropping to Proof cost quality for nothing. Under a cgroup
+        # limit the two are identical, because there the overshoot is a kill.
+        gate_ram = effective_ram_gb(ram)
         max_out = _max_output_side(ram, stage_max_px=stage_max_px)
         if max(img.size) > max_out:
             timed("resize", img.thumbnail, (max_out, max_out), Image.Resampling.LANCZOS)
@@ -459,22 +482,46 @@ def process_background_removal(
             out = None
             raw_mask = None
             work_side_used = max(width, height)
+            degraded_from: str | None = None
+            degraded_ram_gate: bool = False
             while out is None:
                 engine = ENGINES[used]
                 try:
-                    engine.check_resources(ram)
+                    engine.check_resources(gate_ram)
                     work_img = get_work_img(used)
                     work_side_used = max(work_img.size)
                     out, raw_mask = timed(f"engine:{used}", _run_with_captured_mask, engine, work_img)
-                except (EngineUnavailable, MemoryError) as exc:
-                    if engine.fallback is None:
-                        if used != "quick":
-                            used_prev, used = used, "quick"
-                            warning = f"{used_prev} unavailable ({exc}); used quick."
-                            continue
+                except Exception as exc:
+                    if not isinstance(exc, (EngineUnavailable, MemoryError)) and not is_allocation_failure(exc):
                         raise
-                    warning = f"{used} unavailable ({exc}); used {engine.fallback}."
-                    used = engine.fallback
+                    step_down = engine.fallback or _PREV_TIER.get(used)
+                    if step_down is None:
+                        raise
+                    models.free(keep_primary=False)
+                    free_memory()
+                    if degraded_from is None:
+                        # Record only the FIRST step: the user asked for this
+                        # stage, and quoting an intermediate stage's gate in the
+                        # message reads as a contradiction.
+                        degraded_from = used
+                        degraded_ram_gate = isinstance(exc, EngineUnavailable)
+                    used = step_down
+
+            if degraded_from is not None:
+                asked = str(STAGE_BY_ID[degraded_from]["name"])
+                got = str(STAGE_BY_ID[used]["name"])
+                if degraded_ram_gate:
+                    need = ENGINES[degraded_from].min_ram_gb
+                    warning = (
+                        f"{asked} needs about {need:.2f} GB of free memory but only "
+                        f"{ram:.2f} GB was available, so {got} was used for this image. "
+                        f"Close other apps and retry for {asked} quality."
+                    )
+                else:
+                    warning = (
+                        f"{asked} ran out of memory on this image, so {got} was used "
+                        f"instead. Close other apps and retry for {asked} quality."
+                    )
 
             refined_work = postprocess_work(out, raw_mask, used)
             out_rgb_work = resize_f32(out.rgb, work_img.size[::-1]) if out.rgb.shape[:2] != (work_img.height, work_img.width) else out.rgb
@@ -502,7 +549,7 @@ def process_background_removal(
                 next_tier = _NEXT_TIER[used]
                 next_engine = ENGINES[next_tier]
                 try:
-                    next_engine.check_resources(ram)
+                    next_engine.check_resources(gate_ram)
                     retry_img = get_work_img(next_tier)
                     retry_out, retry_mask = timed(
                         f"engine:{next_tier}", _run_with_captured_mask, next_engine, retry_img
@@ -529,7 +576,9 @@ def process_background_removal(
                         score = retry_score
                     else:
                         out.log.append(f"retry: {used}->{next_tier} kept {used} ({score} >= {retry_score})")
-                except (EngineUnavailable, MemoryError) as exc:
+                except Exception as exc:
+                    if not isinstance(exc, (EngineUnavailable, MemoryError)) and not is_allocation_failure(exc):
+                        raise
                     out.log.append(f"retry: {used}->{next_tier} skipped ({exc})")
 
             if not score["ok"]:

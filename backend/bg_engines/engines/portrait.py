@@ -4,7 +4,8 @@ import numpy as np
 from PIL import Image
 
 from .. import models
-from ..common import (analyze, apply_consensus, available_ram_gb, clean_hair_wall_pockets, decontaminate,
+from ..common import (analyze, apply_consensus, available_ram_gb, clean_hair_wall_pockets,
+                      consensus_safe_mask, decontaminate,
                       defringe_light_bg, keep_main_subject, refine_with_matting,
                       resize_f32, restore_thick_regions, safe_step)
 from .base import Engine, EngineOutput
@@ -15,7 +16,7 @@ class PortraitEngine(Engine):
 
     tier = "portrait"
     label = "Portrait & People"
-    min_ram_gb = 1.2
+    min_ram_gb = 0.7
 
     def run(self, img: Image.Image) -> EngineOutput:
         log: list[str] = []
@@ -24,7 +25,8 @@ class PortraitEngine(Engine):
         used = "isnet-general-use"
         mask = mask_a
         mask_b: np.ndarray | None = None
-        if available_ram_gb() >= 1.5:
+        # Measured need, not a guess: see models.can_run.
+        if models.can_run("u2net_human_seg"):
             try:
                 cand_b = models.segment(img, "u2net_human_seg", 768)
                 area_a, area_b = float((mask_a > 0.5).mean()), float((cand_b > 0.5).mean())
@@ -44,6 +46,7 @@ class PortraitEngine(Engine):
         stats = analyze(rgb_preview, mask_preview)
         log.append(f"analysis: {stats}")
         alpha = refine_with_matting(rgb, mask, work_side=512, tier=self.tier, log=log)
+        pre_consensus = alpha
         alpha = safe_step(
             "consensus",
             alpha,
@@ -51,7 +54,7 @@ class PortraitEngine(Engine):
             0.65,
             log,
         )
-        thick_safe = np.where((alpha > 0.35) | ((mask_b if mask_b is not None else mask) > 0.5), mask, mask_b if mask_b is not None else mask)
+        thick_safe = consensus_safe_mask(pre_consensus, alpha, mask, mask_a, mask_b)
         alpha = restore_thick_regions(alpha, thick_safe, log)
         alpha = safe_step("keep_main_subject", alpha, lambda a: keep_main_subject(a, rgb, 0.05, log), 0.35, log)
         alpha = clean_hair_wall_pockets(rgb, alpha, log)

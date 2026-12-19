@@ -18,11 +18,18 @@ class QuickEngine(Engine):
     def run(self, img: Image.Image) -> EngineOutput:
         log: list[str] = []
         rgb = np.asarray(img.convert("RGB"), dtype=np.float32) / 255.0
-        # On 512 MB containers, use lightweight pre-cached u2netp at <=960px to avoid OOM.
-        low_ram = available_ram_gb() < 0.75
-        model_name = "u2netp" if low_ram else "isnet-general-use"
-        max_side = 960 if low_ram else 1024
-        mask = models.segment(img, model_name, max_side)
+        # Ask for the good model and let models.affordable_model() decide what
+        # actually fits - it owns the measured per-model RAM gates. A second
+        # hardcoded threshold here used to pin anything under 0.75 GB to
+        # u2netp (4.4 MB), so a machine with 0.61 GB free silently got
+        # toy-model quality even though isnet-general-use (170 MB) runs there
+        # in under 8 seconds.
+        ram = available_ram_gb()
+        mask = models.segment(img, "isnet-general-use", 1024)
+        model_name = models.last_segment_model("isnet-general-use")
+        # Skip the second pass only when the person model itself will not fit;
+        # 0.45 GB is its measured requirement, not a guess.
+        low_ram = ram < 0.45
         # Add the person-specific mask when memory allows so the fastest tier still
         # keeps hair and face silhouettes that the general model can miss.
         if not low_ram:

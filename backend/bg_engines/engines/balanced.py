@@ -6,7 +6,7 @@ from PIL import Image
 from .. import models
 from ..common import (apply_consensus, available_ram_gb, clean_hair_wall_pockets,
                       decontaminate, defringe_light_bg, keep_main_subject,
-                      refine_with_matting, restore_thick_regions, safe_step,
+                      consensus_safe_mask, refine_with_matting, restore_thick_regions, safe_step,
                       union_near_base_mask)
 from .base import Engine, EngineOutput
 
@@ -16,7 +16,7 @@ class BalancedEngine(Engine):
 
     tier = "balanced"
     label = "Balanced Studio"
-    min_ram_gb = 1.0
+    min_ram_gb = 0.6
 
     def run(self, img: Image.Image) -> EngineOutput:
         log: list[str] = []
@@ -28,7 +28,8 @@ class BalancedEngine(Engine):
         # Use a person mask only as a second opinion. A raw union can retain
         # nearby scenery; consensus below removes disagreements while restoring
         # solid hair, skin, and clothing details.
-        if available_ram_gb() >= 1.5:
+        # Measured need, not a guess: see models.can_run.
+        if models.can_run("u2net_human_seg"):
             try:
                 candidate = models.segment(img, "u2net_human_seg", 640)
                 area_a = float((mask_a > 0.5).mean())
@@ -43,6 +44,7 @@ class BalancedEngine(Engine):
                 log.append(f"balanced: person mask unavailable ({exc!r})")
         models.free()
         alpha = refine_with_matting(rgb, mask, work_side=512, tier=self.tier, log=log)
+        pre_consensus = alpha
         alpha = safe_step(
             "consensus",
             alpha,
@@ -50,12 +52,7 @@ class BalancedEngine(Engine):
             0.65,
             log,
         )
-        detail_mask = mask_b if mask_b is not None else mask
-        thick_safe = np.where(
-            (alpha > 0.35) | (detail_mask > 0.5),
-            mask,
-            mask_a,
-        )
+        thick_safe = consensus_safe_mask(pre_consensus, alpha, mask, mask_a, mask_b)
         alpha = restore_thick_regions(alpha, thick_safe, log)
         alpha = safe_step("keep_main_subject", alpha, lambda a: keep_main_subject(a, rgb, 0.05, log), 0.35, log)
         alpha = clean_hair_wall_pockets(rgb, alpha, log)

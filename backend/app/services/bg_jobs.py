@@ -4,14 +4,21 @@ from __future__ import annotations
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+import logging
 import threading
 import time
 import uuid
 
 from bg_engines import BgRemovalResult, process_background_removal
 from bg_engines.runtime import BgProcessingCancelled, estimate_seconds
-from app.services.memory_guard import log_heavy_end, log_heavy_start
+from app.services.memory_guard import (
+    log_heavy_end,
+    log_heavy_start,
+    user_facing_engine_error,
+)
 from app.services.credit_enforcement import refund_credit
+
+logger = logging.getLogger("zenvyra.bg_jobs")
 
 
 @dataclass
@@ -67,6 +74,11 @@ class BgJob:
         if res is not None and res.debug_path:
             data["debug_path"] = res.debug_path
         return data
+
+
+def _user_facing_error(exc: Exception) -> str:
+    """Message shown for a failed background-removal job (shared with the sync route)."""
+    return user_facing_engine_error(exc, "Background removal")
 
 
 class BgJobQueueFull(RuntimeError):
@@ -163,10 +175,11 @@ def _run_job(job: BgJob) -> None:
         if job.credit_user_id:
             refund_credit(job.credit_user_id)
     except Exception as exc:
+        logger.exception("Background-removal job %s failed: %s", job.id, exc)
         with job.lock:
             job.status = "error"
             job.stage = "Failed"
-            job.error = str(exc)
+            job.error = _user_facing_error(exc)
         log_heavy_end("bg-job", "error", int((time.time() - (job.started_at or time.time())) * 1000))
         if job.credit_user_id:
             refund_credit(job.credit_user_id)
