@@ -58,6 +58,34 @@ TIER_WORK_SIDE: dict[str, int] = {
     "pro": 1280,
     "ultra": 2048,
 }
+# A photo with no foreground subject (landscape, texture, aerial) produces a
+# near-empty mask. Measured on a 10-image corpus: scenery kept 0.0-0.7% of the
+# frame, while the smallest real subject (a honey jar) kept 13.8%. 2% sits in
+# that gap with wide margin on both sides.
+_MIN_SUBJECT_COVERAGE = 0.02
+# Real subjects scored 1-2 connected pieces; scenery scored 15-57. score_result
+# already flags >3 (>8 for groups) as not-ok, so 10 only catches true shredding.
+_MAX_SUBJECT_FRAGMENTS = 10
+
+NO_SUBJECT_WARNING = (
+    "No clear subject was detected in this image. Background removal works best on photos "
+    "with a distinct person, product, or object in the foreground."
+)
+
+
+def subject_quality_warning(coverage: float, fragment_count: int) -> str | None:
+    """Warn when the cutout is empty or shredded, so a bad result explains itself."""
+    if coverage < _MIN_SUBJECT_COVERAGE:
+        return NO_SUBJECT_WARNING
+    if fragment_count > _MAX_SUBJECT_FRAGMENTS:
+        return (
+            f"The subject came out in {fragment_count} separate pieces. This usually means the "
+            "background is busy or low in contrast. A photo with clearer separation between "
+            "subject and background will cut out better."
+        )
+    return None
+
+
 _NEXT_TIER: dict[str, Tier] = {
     "quick": "balanced",
     "balanced": "pro",
@@ -586,6 +614,16 @@ def process_background_removal(
                     f"score_note: used={used} fragments={score['fragment_count']} "
                     f"fringe={score['fringe_score']:.2f} halo={score['halo_score']:.2f}"
                 )
+
+            coverage = float((refined_work > 0.5).mean())
+            subject_warning = subject_quality_warning(coverage, int(score["fragment_count"]))
+            if subject_warning is not None:
+                out.log.append(f"subject_note: coverage={coverage:.4f} -> {subject_warning[:40]}...")
+                # An absent subject explains the whole result, so it outranks a tier
+                # downgrade note. Shredding only fills an otherwise empty slot.
+                if subject_warning is NO_SUBJECT_WARNING or not warning:
+                    warning = subject_warning
+
             _cache_put(key, (out, raw_mask, refined_work, score, used, warning, work_side_used))
 
         work_cache.clear()
