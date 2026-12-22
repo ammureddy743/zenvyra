@@ -9,9 +9,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Pre-cache the models used by the default Studio tier. Without this, the first
-# production request downloads both large models while the user waits.
-RUN python -c "from rembg import new_session; new_session('u2netp'); new_session('isnet-general-use'); new_session('u2net_human_seg'); new_session('birefnet-general'); new_session('birefnet-general-lite')"
+# Pre-cache every model an engine can select, including the fallback targets in
+# models.py. Without this, a memory-pressured container downloads a model mid-
+# request while the user waits.
+RUN python -c "from rembg import new_session; new_session('u2netp'); new_session('u2net'); new_session('isnet-general-use'); new_session('u2net_human_seg'); new_session('birefnet-general'); new_session('birefnet-general-lite')"
 
 COPY app ./app
 COPY bg_engines ./bg_engines
