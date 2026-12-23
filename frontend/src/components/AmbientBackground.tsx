@@ -1,4 +1,33 @@
+"use client";
+
+import { usePathname } from "next/navigation";
+
+/**
+ * The page backdrop.
+ *
+ * Marketing pages keep the brand wash. Pages where someone is looking at
+ * their own photograph do not: coloured light cast behind an image makes its
+ * colour harder to judge, which is why Lightroom, Capture One and Resolve
+ * keep a neutral grey surround. On those routes the glows are replaced by a
+ * neutral ground so the only colour on screen is the image itself.
+ */
+const NEUTRAL_ROUTES = ["/tools/", "/assets"];
+
 export function AmbientBackground() {
+  const pathname = usePathname();
+  const neutral = NEUTRAL_ROUTES.some((prefix) => pathname.startsWith(prefix));
+
+  if (neutral) {
+    return (
+      <div
+        aria-hidden="true"
+        className="pointer-events-none fixed inset-0 z-0 overflow-hidden bg-[#f1f2f4] dark:bg-[#0b0b0c]"
+      >
+        <div className="absolute inset-0 bg-studio-grid opacity-60 dark:opacity-45" />
+      </div>
+    );
+  }
+
   return (
     <div
       aria-hidden="true"
