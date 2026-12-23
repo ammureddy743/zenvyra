@@ -1,3 +1,5 @@
+import hmac
+
 from fastapi import APIRouter, Body, Header, HTTPException
 
 from app.config import get_settings
@@ -54,14 +56,25 @@ async def list_tools():
 
 
 def _is_authorized_admin(admin_key: str | None, admin_email: str | None) -> bool:
-    if admin_key and admin_key == settings.admin_access_key:
-        return True
+    """Admin access requires the secret key; an email alone is never enough.
+
+    A header or request body stating an email is not proof of identity: the
+    caller chooses it freely and nothing here verifies they own that address.
+    The email allow-list is kept, but only to narrow access further when it is
+    configured, never to grant it.
+    """
+    configured = settings.admin_access_key.strip()
+    if not configured:
+        # An unset key must deny everyone rather than admit anyone.
+        return False
+    if not admin_key or not hmac.compare_digest(admin_key.strip(), configured):
+        return False
     allowed = {
         e.strip().lower() for e in settings.admin_emails.split(",") if e.strip()
     }
-    if admin_email and admin_email.strip().lower() in allowed:
-        return True
-    return False
+    if allowed:
+        return bool(admin_email) and admin_email.strip().lower() in allowed
+    return True
 
 
 @router.post(f"{settings.api_v1_prefix}/admin/verify")

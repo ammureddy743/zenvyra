@@ -19,7 +19,10 @@ class Settings(BaseSettings):
     default_bg_model: str = "pro"
     supabase_url: str = ""
     supabase_service_role_key: str = ""
-    admin_access_key: str = "zenvyra-dev-2026"
+    # No default on purpose. This repository is public, so any literal here is a
+    # published credential. Empty means admin endpoints deny everyone until
+    # ADMIN_ACCESS_KEY is set in the environment.
+    admin_access_key: str = ""
     admin_emails: str = ""
 
     model_config = SettingsConfigDict(
