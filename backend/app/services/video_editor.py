@@ -107,7 +107,7 @@ def process_video_edit(
             str(output_path),
         ]
         try:
-            result = subprocess.run(
+            subprocess.run(
                 command,
                 check=True,
                 capture_output=True,

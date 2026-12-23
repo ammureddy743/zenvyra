@@ -10,7 +10,11 @@ import threading
 import time
 import uuid
 
-from app.services.image_generator import GeneratedImageResult, generate_image_from_prompt
+from app.services.image_generator import (
+    GeneratedImageResult,
+    UpstreamImageServiceError,
+    generate_image_from_prompt,
+)
 from app.services.credit_enforcement import refund_credit
 
 logger = logging.getLogger("zenvyra.background_generation")
@@ -132,6 +136,18 @@ def _run_job(job: BackgroundGenerationJob) -> None:
             )
         )
         job.status = "complete"
+    except UpstreamImageServiceError as exc:
+        # The free upstream services time out and fault routinely. That is an
+        # operational condition, not a defect, so it is logged without a
+        # traceback and the user is told what actually happened.
+        logger.warning("Prompt background generation unavailable (job=%s): %s", job.id, exc)
+        job.status = "error"
+        job.error = (
+            "The image service is busy and did not return an image in time. "
+            "Please try again in a minute."
+        )
+        if job.credit_user_id:
+            refund_credit(job.credit_user_id)
     except Exception:
         logger.exception("Prompt background generation failed (job=%s)", job.id)
         job.status = "error"

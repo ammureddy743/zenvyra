@@ -78,7 +78,6 @@ def process_passport_photo(
     if len(xs) > 0 and len(ys) > 0:
         x_min, x_max = int(xs.min()), int(xs.max())
         y_min, y_max = int(ys.min()), int(ys.max())
-        fg_w = max(1, x_max - x_min)
         fg_h = max(1, y_max - y_min)
 
         # Pad top by 18% of subject height for compliant headroom

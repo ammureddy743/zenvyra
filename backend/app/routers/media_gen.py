@@ -1,10 +1,14 @@
 import logging
 
 from fastapi import APIRouter, Form, Header, HTTPException, Request, Response
+from fastapi.concurrency import run_in_threadpool
 
 from app.config import get_settings
 from app.routers.deps import image_response_headers
-from app.services.image_generator import generate_image_from_prompt
+from app.services.image_generator import (
+    UpstreamImageServiceError,
+    generate_image_from_prompt,
+)
 from app.services.background_generation_jobs import (
     BackgroundGenerationRateLimited,
     BackgroundGenerationQueueFull,
@@ -132,12 +136,19 @@ async def generate_image(
             width=width,
             height=height,
         )
+    except UpstreamImageServiceError as exc:
+        logger.warning("Image generation unavailable: %s", exc)
+        raise HTTPException(
+            status_code=502,
+            detail="The image service is busy and did not return an image in time. "
+                   "Please try again in a minute.",
+        ) from exc
     except Exception as exc:
         logger.exception("Image generation failed: %s", exc)
         raise HTTPException(
             status_code=502,
             detail="Image generation service is busy or unavailable. Please try again.",
-        )
+        ) from exc
 
     return Response(
         content=result.image_bytes,

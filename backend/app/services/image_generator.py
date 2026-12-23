@@ -38,6 +38,14 @@ STYLE_PRESETS: dict[str, dict[str, str]] = {
 }
 
 
+class UpstreamImageServiceError(RuntimeError):
+    """A free upstream image service was slow, busy, or returned no usable image.
+
+    This is an expected operational condition, not a defect in this codebase, so
+    callers log it at WARNING without a traceback and tell the user to retry.
+    """
+
+
 @dataclass
 class GeneratedImageResult:
     image_bytes: bytes
@@ -158,7 +166,7 @@ async def _try_aihorde(
         check_resp.raise_for_status()
         check_data = check_resp.json()
         if check_data.get("faulted"):
-            raise RuntimeError("AI Horde generation faulted.")
+            raise UpstreamImageServiceError("AI Horde generation faulted.")
         if check_data.get("done"):
             status_resp = await client.get(
                 f"https://aihorde.net/api/v2/generate/status/{job_id}",
@@ -169,16 +177,16 @@ async def _try_aihorde(
             if data.get("generations"):
                 gen = data["generations"][0]
                 if gen.get("censored"):
-                    raise RuntimeError("AI Horde worker returned a censored placeholder.")
+                    raise UpstreamImageServiceError("AI Horde worker returned a censored placeholder.")
                 img_url = gen["img"]
                 img_resp = await client.get(img_url)
                 img_resp.raise_for_status()
                 if _is_censored_placeholder(img_resp.content):
-                    raise RuntimeError("AI Horde worker returned a monochrome censored placeholder.")
+                    raise UpstreamImageServiceError("AI Horde worker returned a monochrome censored placeholder.")
                 fitted = _fit_to_target(img_resp.content, safe_w, safe_h)
                 return fitted, "image/jpeg"
 
-    raise TimeoutError("AI Horde generation timed out.")
+    raise UpstreamImageServiceError("AI Horde generation timed out.")
 
 
 async def generate_image_from_prompt(
